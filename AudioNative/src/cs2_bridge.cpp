@@ -1,12 +1,39 @@
 #include "cs2_bridge.h"
 #include "voice_proto.h"
 
+#include <engine2/igameeventsystem.h>
+#include <engine2/ivengineserver2.h>
+#include <irecipientfilter.h>
+#include <networksystem/inetworkmessages.h>
+#include <networksystem/inetworkserializer.h>
+
+#include <cstddef>
 #include <cstdio>
 #include <string>
+
+static_assert(offsetof(NetMessageInfo_t, m_pfnAllocateMessage) == sizeof(void*),
+              "Unexpected NetMessageInfo_t::m_pfnAllocateMessage offset in s2sdk");
 
 namespace audio_ext {
 
 namespace {
+
+class FastRecipientFilter final : public IRecipientFilter {
+public:
+    explicit FastRecipientFilter(uint64_t mask) noexcept {
+        recipients_.SetDWord(0, static_cast<uint32>(mask & 0xFFFFFFFFull));
+        recipients_.SetDWord(1, static_cast<uint32>(mask >> 32));
+    }
+
+    ~FastRecipientFilter() override = default;
+    NetChannelBufType_t GetNetworkBufType() const override { return BUF_DEFAULT; }
+    bool IsInitMessage() const override { return false; }
+    const CPlayerBitVec& GetRecipients() const override { return recipients_; }
+    CPlayerSlot GetPredictedPlayerSlot() const override { return CPlayerSlot(-1); }
+
+private:
+    CPlayerBitVec recipients_{};
+};
 
 // --- Shared C ABI forwarding functions ---
 int32_t Api_SetRunning(int32_t running) {
@@ -190,24 +217,24 @@ bool Cs2Bridge::Initialize(const sw_memory_00001* memory, const sw_shared_00001*
     s_instance_ = this;
 
     void* iface = nullptr;
-    if (memory_->get_valve_interface(memory_, "NetworkMessagesVersion001", &iface) != SW_OK || !iface) {
-        std::fprintf(stderr, "[audio_native] Failed to get NetworkMessagesVersion001\n");
+    if (memory_->get_valve_interface(memory_, NETWORKMESSAGES_INTERFACE_VERSION, &iface) != SW_OK || !iface) {
+        std::fprintf(stderr, "[audio_native] Failed to get %s\n", NETWORKMESSAGES_INTERFACE_VERSION);
         Shutdown();
         return false;
     }
-    net_messages_ = iface;
+    net_messages_ = static_cast<INetworkMessages*>(iface);
 
     iface = nullptr;
-    if (memory_->get_valve_interface(memory_, "GameEventSystemServerV001", &iface) != SW_OK || !iface) {
-        std::fprintf(stderr, "[audio_native] Failed to get GameEventSystemServerV001\n");
+    if (memory_->get_valve_interface(memory_, GAMEEVENTSYSTEM_INTERFACE_VERSION, &iface) != SW_OK || !iface) {
+        std::fprintf(stderr, "[audio_native] Failed to get %s\n", GAMEEVENTSYSTEM_INTERFACE_VERSION);
         Shutdown();
         return false;
     }
-    game_event_system_ = iface;
+    game_event_system_ = static_cast<IGameEventSystem*>(iface);
 
     iface = nullptr;
-    if (memory_->get_valve_interface(memory_, "Source2EngineToServer001", &iface) == SW_OK && iface) {
-        engine_server_ = iface;
+    if (memory_->get_valve_interface(memory_, SOURCE2ENGINETOSERVER_INTERFACE_VERSION, &iface) == SW_OK && iface) {
+        engine_server_ = static_cast<IVEngineServer2*>(iface);
     }
 
     // Pre-resolve svc_VoiceData (47) metadata on the main thread before starting the worker.
@@ -270,15 +297,15 @@ void Cs2Bridge::Shutdown() {
     }
 }
 
-valve::INetworkMessageInternal* Cs2Bridge::GetVoiceMetaCached() noexcept {
-    valve::INetworkMessageInternal* cached = voice_meta_cache_.load(std::memory_order_acquire);
+NetMessageInfo_t* Cs2Bridge::GetVoiceMetaCached() noexcept {
+    NetMessageInfo_t* cached = voice_meta_cache_.load(std::memory_order_acquire);
     if (cached) {
         return cached;
     }
     if (!net_messages_) {
         return nullptr;
     }
-    valve::INetworkMessageInternal* resolved = valve::FindNetworkMessageById(net_messages_, kVoiceDataMsgId);
+    NetMessageInfo_t* resolved = net_messages_->FindNetworkMessageById(kVoiceDataMsgId);
     if (resolved) {
         voice_meta_cache_.store(resolved, std::memory_order_release);
     }
@@ -288,17 +315,17 @@ valve::INetworkMessageInternal* Cs2Bridge::GetVoiceMetaCached() noexcept {
 bool Cs2Bridge::AllocateVoiceMessage(void*& out_cmsg, void*& out_proto) noexcept {
     out_cmsg = nullptr;
     out_proto = nullptr;
-    valve::INetworkMessageInternal* meta = GetVoiceMetaCached();
-    if (!meta) {
+    NetMessageInfo_t* meta = GetVoiceMetaCached();
+    if (!meta || !meta->m_pfnAllocateMessage) {
         return false;
     }
-    valve::CNetMessage* cmsg = valve::AllocateNetMessage(meta);
+    CNetMessage* cmsg = meta->AllocateMessage();
     if (!cmsg) {
         return false;
     }
-    void* proto = valve::NetMessageAsProto(cmsg);
+    void* proto = cmsg->AsProto();
     if (!proto) {
-        valve::DeleteNetMessage(cmsg);
+        delete cmsg;
         return false;
     }
     out_cmsg = cmsg;
@@ -307,20 +334,20 @@ bool Cs2Bridge::AllocateVoiceMessage(void*& out_cmsg, void*& out_proto) noexcept
 }
 
 void Cs2Bridge::SendAndDestroyVoiceMessage(void* raw_cmsg, uint64_t recipients_mask) noexcept {
-    auto* cmsg = static_cast<valve::CNetMessage*>(raw_cmsg);
+    auto* cmsg = static_cast<CNetMessage*>(raw_cmsg);
     if (!cmsg) {
         return;
     }
-    valve::INetworkMessageInternal* meta = GetVoiceMetaCached();
+    NetMessageInfo_t* meta = GetVoiceMetaCached();
     if (meta && game_event_system_ && recipients_mask != 0) {
-        valve::FastRecipientFilter filter(recipients_mask);
-        valve::PostEventAbstract(game_event_system_, valve::CSplitScreenSlot(-1), false, &filter, meta, cmsg, 0);
+        FastRecipientFilter filter(recipients_mask);
+        game_event_system_->PostEventAbstract(CSplitScreenSlot(-1), false, &filter, meta, cmsg, 0);
     }
-    valve::DeleteNetMessage(cmsg);
+    delete cmsg;
 }
 
 void Cs2Bridge::DestroyVoiceMessage(void* raw_cmsg) noexcept {
-    valve::DeleteNetMessage(static_cast<valve::CNetMessage*>(raw_cmsg));
+    delete static_cast<CNetMessage*>(raw_cmsg);
 }
 
 void Cs2Bridge::SeedOnlinePlayersFromEngine() noexcept {
@@ -329,8 +356,8 @@ void Cs2Bridge::SeedOnlinePlayersFromEngine() noexcept {
     }
     uint64_t mask = 0;
     for (int i = 0; i < kMaxPlayers; ++i) {
-        const uint16_t uid = valve::GetPlayerUserId(engine_server_, i);
-        if (uid != 0xFFFFu) {
+        const int uid = engine_server_->GetPlayerUserId(CPlayerSlot(i)).Get();
+        if (uid >= 0 && uid != 0xFFFF) {
             mask |= (1ull << i);
         }
     }
@@ -351,7 +378,7 @@ bool Cs2Bridge::InstallVtableHooks() {
         std::fprintf(stderr, "[audio_native] find_vtable(server, CSource2Server) failed\n");
         return false;
     }
-    const uint32_t game_frame_off = resolve_offset("CSource2Server::GameFrame", 19u);
+    const uint32_t game_frame_off = resolve_offset("CSource2Server::GameFrame", 20u);
     if (memory_->hook_vtable(
             memory_,
             server_vtable,

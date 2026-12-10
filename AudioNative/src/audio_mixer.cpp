@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
 #endif
 
@@ -60,7 +62,12 @@ void MixAddInPlaceScalar(float* dst, const float* src, size_t count) noexcept {
     }
 }
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
+// Guarded by CPUID leaf 1 ECX bit 27 (OSXSAVE) before invocation.
+__declspec(noinline) uint64_t ReadXcr0Guarded() noexcept {
+    return _xgetbv(0);
+}
+#elif defined(__x86_64__) || defined(_M_X64)
 // Guarded by CPUID leaf 1 ECX bit 27 (OSXSAVE) before invocation.
 __attribute__((noinline)) uint64_t ReadXcr0Guarded() noexcept {
     uint32_t eax = 0;
@@ -73,7 +80,43 @@ __attribute__((noinline)) uint64_t ReadXcr0Guarded() noexcept {
 } // namespace
 
 MixerIsa DetectHardwareMixerIsa() noexcept {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const unsigned int max_leaf = static_cast<unsigned int>(regs[0]);
+    if (max_leaf < 7) {
+        return MixerIsa::Sse2; // x86-64 architectural baseline guarantees SSE2
+    }
+
+    __cpuid(regs, 1);
+    const unsigned int ecx1 = static_cast<unsigned int>(regs[2]);
+    const bool has_osxsave = (ecx1 & (1u << 27)) != 0;
+    const bool has_avx = (ecx1 & (1u << 28)) != 0;
+    const bool has_fma = (ecx1 & (1u << 12)) != 0;
+    if (!has_osxsave || !has_avx || !has_fma) {
+        return MixerIsa::Sse2;
+    }
+
+    const uint64_t xcr0 = ReadXcr0Guarded();
+    const bool os_ymm = (xcr0 & 0x6ull) == 0x6ull;       // XMM + YMM state enabled by OS
+    const bool os_zmm = (xcr0 & 0xE6ull) == 0xE6ull;     // OPMASK + ZMM_Hi256 + Hi16_ZMM + YMM + XMM
+    if (!os_ymm) {
+        return MixerIsa::Sse2;
+    }
+
+    __cpuidex(regs, 7, 0);
+    const unsigned int ebx7 = static_cast<unsigned int>(regs[1]);
+    const bool has_avx2 = (ebx7 & (1u << 5)) != 0;
+    const bool has_avx512f = (ebx7 & (1u << 16)) != 0;
+
+    if (has_avx512f && os_zmm) {
+        return MixerIsa::Avx512F;
+    }
+    if (has_avx2) {
+        return MixerIsa::Avx2Fma;
+    }
+    return MixerIsa::Sse2;
+#elif defined(__x86_64__) || defined(_M_X64)
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
         return MixerIsa::Sse2; // x86-64 architectural baseline guarantees SSE2

@@ -4,10 +4,21 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <chrono>
+#else
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+#endif
 
 #ifndef AUDIO_NATIVE_TIER_NAME
 #define AUDIO_NATIVE_TIER_NAME "compat"
@@ -392,6 +403,26 @@ bool AudioEngine::Init(IVoiceTransport* transport, bool start_worker, std::strin
     stop_worker_.store(false, std::memory_order_release);
 
     if (start_worker) {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        HANDLE timer = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) {
+            timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+        HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!timer || !stop_ev) {
+            if (err_out) *err_out = "Failed to create Windows waitable timer / stop event";
+            if (timer) CloseHandle(timer);
+            if (stop_ev) CloseHandle(stop_ev);
+            return false;
+        }
+        timer_handle_ = timer;
+        stop_event_handle_ = stop_ev;
+        worker_thread_ = std::thread(&AudioEngine::WorkerThreadMain, this);
+#else
         timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         stop_event_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (timer_fd_ < 0 || stop_event_fd_ < 0) {
@@ -413,6 +444,7 @@ bool AudioEngine::Init(IVoiceTransport* transport, bool start_worker, std::strin
         }
 
         worker_thread_ = std::thread(&AudioEngine::WorkerThreadMain, this);
+#endif
     }
 
     initialized_.store(true, std::memory_order_release);
@@ -427,6 +459,24 @@ void AudioEngine::Shutdown() {
     running_.store(false, std::memory_order_release);
     stop_worker_.store(true, std::memory_order_release);
 
+#ifdef _WIN32
+    if (stop_event_handle_) {
+        SetEvent(static_cast<HANDLE>(stop_event_handle_));
+    }
+
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+
+    if (timer_handle_) {
+        CloseHandle(static_cast<HANDLE>(timer_handle_));
+        timer_handle_ = nullptr;
+    }
+    if (stop_event_handle_) {
+        CloseHandle(static_cast<HANDLE>(stop_event_handle_));
+        stop_event_handle_ = nullptr;
+    }
+#else
     if (stop_event_fd_ >= 0) {
         const uint64_t wake = 1;
         const ssize_t ignored = write(stop_event_fd_, &wake, sizeof(wake));
@@ -445,6 +495,7 @@ void AudioEngine::Shutdown() {
         close(stop_event_fd_);
         stop_event_fd_ = -1;
     }
+#endif
 
     QueuedVoiceMsg item{};
     while (send_queue_.TryPop(item)) {
@@ -483,6 +534,45 @@ void AudioEngine::Shutdown() {
 }
 
 void AudioEngine::WorkerThreadMain() {
+#ifdef _WIN32
+    HANDLE handles[2] = {
+        static_cast<HANDLE>(timer_handle_),
+        static_cast<HANDLE>(stop_event_handle_),
+    };
+    const auto period = std::chrono::milliseconds(kTickIntervalMs);
+    auto next_tick = std::chrono::steady_clock::now() + period;
+
+    while (!stop_worker_.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (next_tick > now) {
+            const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next_tick - now).count();
+            LARGE_INTEGER due{};
+            const int64_t ticks_100ns = rem_ns / 100;
+            due.QuadPart = -(ticks_100ns > 1 ? ticks_100ns : 1);
+            if (!SetWaitableTimer(handles[0], &due, 0, nullptr, nullptr, FALSE)) {
+                break;
+            }
+            const DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0 + 1 || w == WAIT_FAILED) {
+                break;
+            }
+        }
+
+        if (stop_worker_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        const auto after_wait = std::chrono::steady_clock::now();
+        next_tick += period;
+        if (next_tick + period < after_wait) {
+            next_tick = after_wait + period;
+        }
+
+        if (running_.load(std::memory_order_acquire)) {
+            ProcessTick();
+        }
+    }
+#else
     pollfd fds[2]{};
     fds[0].fd = timer_fd_;
     fds[0].events = POLLIN;
@@ -510,6 +600,7 @@ void AudioEngine::WorkerThreadMain() {
             }
         }
     }
+#endif
 }
 
 bool AudioEngine::SetOpusComplexity(int32_t complexity) {

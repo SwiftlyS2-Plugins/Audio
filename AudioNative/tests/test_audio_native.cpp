@@ -13,7 +13,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <mutex>
 #include <random>
 #include <string>
@@ -531,7 +541,11 @@ void TestAudioEngineCore() {
 
 void TestUniversalLoaderDispatch() {
 #ifdef AUDIO_NATIVE_DIST_DIR
+#ifdef _WIN32
+    const std::string loader_path = std::string(AUDIO_NATIVE_DIST_DIR) + "/audio_native.dll";
+#else
     const std::string loader_path = std::string(AUDIO_NATIVE_DIST_DIR) + "/audio_native.so";
+#endif
     const MixerIsa hw = DetectHardwareMixerIsa();
 
     std::vector<const char*> tiers = {"auto", "compat"};
@@ -546,8 +560,24 @@ void TestUniversalLoaderDispatch() {
     };
 
     for (const char* tier : tiers) {
-        setenv("AUDIO_NATIVE_ISA", tier, 1);
         g_core_calls = 0;
+#ifdef _WIN32
+        _putenv_s("AUDIO_NATIVE_ISA", tier);
+        HMODULE h = LoadLibraryA(loader_path.c_str());
+        CHECK(h != nullptr, "LoadLibraryA universal audio_native.dll");
+        if (h) {
+            auto init_fn = reinterpret_cast<sw_extension_init_fn>(
+                reinterpret_cast<void*>(GetProcAddress(h, "sw_extension_init")));
+            CHECK(init_fn != nullptr, "GetProcAddress sw_extension_init on loader");
+            if (init_fn) {
+                const int32_t rc = init_fn(&fake_ctx);
+                CHECK(rc == SW_E_FAILED && g_core_calls >= 2,
+                      "universal loader forwarded sw_extension_init into backend");
+            }
+            FreeLibrary(h);
+        }
+#else
+        setenv("AUDIO_NATIVE_ISA", tier, 1);
         void* h = dlopen(loader_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         CHECK(h != nullptr, "dlopen universal audio_native.so");
         if (h) {
@@ -560,9 +590,15 @@ void TestUniversalLoaderDispatch() {
             }
             dlclose(h);
         }
+#endif
     }
+#ifdef _WIN32
+    _putenv_s("AUDIO_NATIVE_ISA", "");
+    std::printf("[PASS] Universal loader audio_native.dll dispatched auto/compat/avx2 backends cleanly\n");
+#else
     unsetenv("AUDIO_NATIVE_ISA");
     std::printf("[PASS] Universal loader audio_native.so dispatched auto/compat/avx2 backends cleanly\n");
+#endif
 #endif
 }
 

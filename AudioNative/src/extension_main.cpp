@@ -56,7 +56,7 @@ SW_API int32_t sw_extension_init(const sw_init_context* ctx) {
             "AudioNative",
             "2.0.0",
             "samyyc",
-            "Native C++/x86-64 ASM VoIP audio engine (static hidden libopus 1.5.2 / engine2 Opus)") != SW_OK)
+            "Native C++/SIMD VoIP audio engine (static hidden libopus 1.5.2)") != SW_OK)
     {
         return SW_E_FAILED;
     }

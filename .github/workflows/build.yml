@@ -17,13 +17,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Cache Opus 1.5.2 & Protobuf 3.21.8 deps
+      - name: Cache s2sdk, Opus 1.5.2 & Protobuf 3.21.8 deps
         uses: actions/cache@v4
         with:
           path: |
             AudioNative/third_party
             AudioNative/build/deps
-          key: audio-native-deps-manylinux228-opus152-pblite3218-v1
+          key: audio-native-deps-manylinux228-s2sdk-opus152-pblite3218-v1
 
       - name: Build static hidden libopus 1.5.2 & libprotobuf-lite 3.21.8
         run: |
@@ -46,6 +46,48 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: audio-native-linux-x86_64
+          path: AudioNative/build/dist
+
+  build-audio-native-windows:
+    name: Build AudioNative Windows (MSVC x64 /MT)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Cache s2sdk, Opus 1.5.2 & Protobuf 3.21.8 deps (Windows)
+        uses: actions/cache@v4
+        with:
+          path: |
+            AudioNative/third_party
+            AudioNative/build/deps
+          key: audio-native-deps-windows-msvc-s2sdk-opus152-pblite3218-v1
+
+      - name: Build static libopus 1.5.2 & libprotobuf-lite 3.21.8 (MSVC /MT)
+        shell: pwsh
+        run: |
+          .\AudioNative\scripts\build_deps.ps1
+
+      - name: Configure & build AudioNative Windows (loader + compat/avx2 + unit tests)
+        shell: pwsh
+        run: |
+          cmake -S AudioNative -B AudioNative/build -A x64
+          cmake --build AudioNative/build --config Release --parallel
+
+      - name: Verify PE symbol isolation (only sw_extension_init exported, KERNEL32.dll only)
+        shell: pwsh
+        run: |
+          .\AudioNative\scripts\verify_pe_and_isa.ps1 -DistDir AudioNative/build/dist
+
+      - name: Run native unit tests (Windows)
+        shell: pwsh
+        run: |
+          ctest --test-dir AudioNative/build -C Release --output-on-failure
+
+      - name: Upload AudioNative Windows dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-native-windows-x86_64
           path: AudioNative/build/dist
 
   build-ffmpeg-linux:
@@ -110,7 +152,7 @@ jobs:
   build-plugin:
     name: Build & Package Audio Plugin (.NET 10)
     runs-on: ubuntu-latest
-    needs: [ build-audio-native-linux, build-ffmpeg-linux, build-ffmpeg-windows ]
+    needs: [ build-audio-native-linux, build-audio-native-windows, build-ffmpeg-linux, build-ffmpeg-windows ]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -124,6 +166,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: audio-native-linux-x86_64
+          path: Audio/resources/extensions/audio_native
+
+      - name: Download AudioNative Windows dist into plugin resources
+        uses: actions/download-artifact@v4
+        with:
+          name: audio-native-windows-x86_64
           path: Audio/resources/extensions/audio_native
 
       - name: Download bundled FFmpeg Linux binary

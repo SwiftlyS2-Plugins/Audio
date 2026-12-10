@@ -2,12 +2,16 @@
 
 #include "audio_engine.h"
 #include "audio_native_api.h"
-#include "valve_minimal.h"
 
 #include <swiftlys2/sw_extension.h>
 
 #include <atomic>
 #include <cstdint>
+
+class INetworkMessages;
+struct NetMessageInfo_t;
+class IGameEventSystem;
+class IVEngineServer2;
 
 namespace audio_ext {
 
@@ -31,7 +35,7 @@ public:
     void DestroyVoiceMessage(void* cmsg) noexcept override;
 
 private:
-    valve::INetworkMessageInternal* GetVoiceMetaCached() noexcept;
+    NetMessageInfo_t* GetVoiceMetaCached() noexcept;
     void SeedOnlinePlayersFromEngine() noexcept;
     bool InstallVtableHooks();
     void RemoveVtableHooks();
@@ -53,11 +57,11 @@ private:
     const sw_shared_00001* shared_ = nullptr;
     bool shared_registered_ = false;
 
-    void* net_messages_ = nullptr;
-    void* game_event_system_ = nullptr;
-    void* engine_server_ = nullptr;
+    INetworkMessages* net_messages_ = nullptr;
+    IGameEventSystem* game_event_system_ = nullptr;
+    IVEngineServer2* engine_server_ = nullptr;
 
-    std::atomic<valve::INetworkMessageInternal*> voice_meta_cache_{nullptr};
+    std::atomic<NetMessageInfo_t*> voice_meta_cache_{nullptr};
 
     sw_hook_handle game_frame_hook_ = nullptr;
     void* game_frame_orig_ = nullptr;

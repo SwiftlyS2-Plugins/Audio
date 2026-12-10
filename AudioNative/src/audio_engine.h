@@ -275,9 +275,14 @@ private:
     // Lock-free SPSC queue: audio worker -> main GameFrame thread
     SpscQueue<QueuedVoiceMsg, 1024> send_queue_;
 
-    // Background 30ms timerfd worker thread
+    // Background 30ms periodic worker thread
+#ifdef _WIN32
+    void* timer_handle_ = nullptr;
+    void* stop_event_handle_ = nullptr;
+#else
     int timer_fd_ = -1;
     int stop_event_fd_ = -1;
+#endif
     std::atomic<bool> stop_worker_{false};
     std::thread worker_thread_;
 };

@@ -47,9 +47,9 @@ Enabling this eliminates SILK/Hybrid CPU spikes on vocal/speech passages and low
 
 ### `UseNativeExtension`
 
-Whether to automatically load and attach the bundled native C++/ASM SwiftlyS2 extension (`resources/extensions/audio_native/`) ( `true` by default ).
+Whether to automatically load and attach the bundled native C++/SIMD SwiftlyS2 extension (`resources/extensions/audio_native/`) ( `true` by default ).
 
-On Linux, the native extension is **bundled directly inside the plugin** and automatically loaded/unloaded by `Audio` via `Core.Extension.LoadFromPath` / `UnloadFromPath` — no manual copy to `addons/swiftlys2/extensions/` is required. The universal SSE2-safe loader (`audio_native.so`) detects CPU instruction sets (`CPUID` + `XCR0`) at runtime and loads the optimal backend (`avx2` -> `compat`, both with runtime AVX-512F/AVX2/SSE2/Scalar ASM mixer dispatch and static hidden `libopus 1.5.2`) with zero symbol conflict against `libengine2.so`. If unavailable (e.g. on Windows), the plugin automatically falls back to the optimized C# engine.
+On both **Linux** (`audio_native.so`) and **Windows** (`audio_native.dll`), the native extension is **bundled directly inside the plugin** and automatically loaded/unloaded by `Audio` via `Core.Extension.LoadFromPath` / `UnloadFromPath` — no manual copy to `addons/swiftlys2/extensions/` is required. The universal SSE2-safe loader detects CPU instruction sets (`CPUID` + `XCR0`) at runtime and loads the optimal backend (`avx2` -> `compat`, both with runtime AVX-512F/AVX2/SSE2/Scalar SIMD mixer dispatch and static hidden `libopus 1.5.2`) with zero symbol conflict against `libengine2.so` / `engine2.dll`. If unavailable or disabled, the plugin automatically falls back to the optimized C# engine.
 
 ### `FFMpegPath`
 

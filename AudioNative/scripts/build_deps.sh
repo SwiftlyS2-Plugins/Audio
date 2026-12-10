@@ -10,8 +10,16 @@ OPUS_VER="1.5.2"
 OPUS_SRC="${OPUS_SRC:-${THIRD_PARTY}/opus-${OPUS_VER}}"
 PROTOBUF_VER="3.21.8"
 PROTOBUF_SRC="${PROTOBUF_SRC:-${THIRD_PARTY}/protobuf-${PROTOBUF_VER}}"
+S2SDK_SRC="${S2SDK_SRC:-${THIRD_PARTY}/s2sdk}"
 
 mkdir -p "${THIRD_PARTY}" "${BUILD_ROOT}"
+
+# --- 0. Obtain alliedmodders/s2sdk (cs2 branch) headers if not already present ---
+if [[ ! -f "${S2SDK_SRC}/public/networksystem/inetworkmessages.h" ]]; then
+    echo "=== Cloning alliedmodders/s2sdk (cs2) ==="
+    rm -rf "${S2SDK_SRC}"
+    git clone --depth 1 --branch cs2 https://github.com/alliedmodders/s2sdk.git "${S2SDK_SRC}"
+fi
 
 # --- 1. Obtain opus-1.5.2 source if not already present ---
 if [[ ! -f "${OPUS_SRC}/CMakeLists.txt" ]]; then
