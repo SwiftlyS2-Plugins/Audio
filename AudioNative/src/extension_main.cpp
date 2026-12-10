@@ -54,7 +54,7 @@ SW_API int32_t sw_extension_init(const sw_init_context* ctx) {
     if (init_iface->set_info(
             init_iface,
             "AudioNative",
-            "2.0.0",
+            "2.0.1",
             "samyyc",
             "Native C++/SIMD VoIP audio engine (static hidden libopus 1.5.2)") != SW_OK)
     {

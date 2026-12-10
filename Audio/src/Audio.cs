@@ -30,7 +30,7 @@ namespace Audio;
 
 [PluginMetadata(
   Id = "Audio",
-  Version = "2.0.0",
+  Version = "2.0.1",
   Name = "Audio",
   Author = "samyyc",
   Description = "A high performance VoIP audio lib for swiftlys2."
