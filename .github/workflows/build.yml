@@ -9,11 +9,16 @@ on:
 
 jobs:
   build-audio-native-linux:
-    name: Build AudioNative Linux (SteamRT Sniper)
+    name: Build AudioNative Linux (Debian 11 / SteamRT Sniper ABI)
     runs-on: ubuntu-latest
     container:
-      image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk
+      image: debian:bullseye
     steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates binutils git
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -23,7 +28,7 @@ jobs:
           path: |
             AudioNative/third_party
             AudioNative/build/deps
-          key: audio-native-deps-sniper-opus152-pblite3218-v1
+          key: audio-native-deps-bullseye-opus152-pblite3218-v1
 
       - name: Build static hidden libopus 1.5.2 & libprotobuf-lite 3.21.8
         run: |
