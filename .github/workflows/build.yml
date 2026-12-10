@@ -1,4 +1,4 @@
-name: Build PCM Decoder
+name: Build Audio Plugin & Native Extension
 
 on:
   push:
@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-linux:
-    name: Build Linux (SteamOS SDK)
+  build-audio-native-linux:
+    name: Build AudioNative Linux (SteamRT Sniper)
     runs-on: ubuntu-latest
     container:
       image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk
@@ -17,46 +17,137 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-      
-      - name: Rust version
-        run: |
-          . $HOME/.cargo/env
-          rustc --version
-          cargo --version
+      - name: Cache Opus 1.5.2 & Protobuf 3.21.8 deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            AudioNative/third_party
+            AudioNative/build/deps
+          key: audio-native-deps-sniper-opus152-pblite3218-v1
 
-      - name: Build release
+      - name: Build static hidden libopus 1.5.2 & libprotobuf-lite 3.21.8
         run: |
-          . $HOME/.cargo/env
-          cd PCMDecoder
-          cargo build --release
+          bash AudioNative/scripts/build_deps.sh
 
-      - name: Upload Linux artifact
+      - name: Configure & build AudioNative (loader + compat/avx2 + unit tests)
+        run: |
+          cmake -S AudioNative -B AudioNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build AudioNative/build -j"$(nproc)"
+
+      - name: Verify ELF symbol isolation (zero opus/protobuf leakage) & low-end CPU ISA purity
+        run: |
+          bash AudioNative/scripts/verify_elf_and_isa.sh AudioNative/build/dist
+
+      - name: Run native unit tests
+        run: |
+          ctest --test-dir AudioNative/build --output-on-failure
+
+      - name: Upload AudioNative Linux dist
         uses: actions/upload-artifact@v4
         with:
-          name: pcmdecoder-linux-x86_64
-          path: PCMDecoder/target/release/libpcmdecoder.so
+          name: audio-native-linux-x86_64
+          path: AudioNative/build/dist
 
-  build-windows:
-    name: Build Windows
-    runs-on: windows-latest
+  build-ffmpeg-linux:
+    name: Build Pure-Audio Static FFmpeg Linux (musl)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build release
+      - name: Install build dependencies (musl-tools + nasm)
         run: |
-          cd PCMDecoder
-          cargo build --release
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools nasm xz-utils
 
-      - name: Upload Windows artifacts
+      - name: Cache FFmpeg 7.1.1 source
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg/ffmpeg-7.1.1
+          key: ffmpeg-src-7.1.1
+
+      - name: Build stripped static pure-audio FFmpeg (Linux x86_64)
+        run: |
+          bash scripts/build_ffmpeg.sh linux build/ffmpeg/dist-linux/ffmpeg
+          file build/ffmpeg/dist-linux/ffmpeg
+          build/ffmpeg/dist-linux/ffmpeg -version
+
+      - name: Upload FFmpeg Linux binary
         uses: actions/upload-artifact@v4
         with:
-          name: pcmdecoder-windows-x86_64
-          path: PCMDecoder/target/release/pcmdecoder.dll
+          name: ffmpeg-linux-x86_64
+          path: build/ffmpeg/dist-linux/ffmpeg
+
+  build-ffmpeg-windows:
+    name: Build Pure-Audio Static FFmpeg Windows (mingw-w64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (mingw-w64 + nasm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm xz-utils
+
+      - name: Cache FFmpeg 7.1.1 source
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg/ffmpeg-7.1.1
+          key: ffmpeg-src-7.1.1
+
+      - name: Build stripped static pure-audio FFmpeg (Windows x86_64)
+        run: |
+          bash scripts/build_ffmpeg.sh windows build/ffmpeg/dist-windows/ffmpeg.exe
+          file build/ffmpeg/dist-windows/ffmpeg.exe
+
+      - name: Upload FFmpeg Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows-x86_64
+          path: build/ffmpeg/dist-windows/ffmpeg.exe
+
+  build-plugin:
+    name: Build & Package Audio Plugin (.NET 10)
+    runs-on: ubuntu-latest
+    needs: [ build-audio-native-linux, build-ffmpeg-linux, build-ffmpeg-windows ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download AudioNative Linux dist into plugin resources
+        uses: actions/download-artifact@v4
+        with:
+          name: audio-native-linux-x86_64
+          path: Audio/resources/extensions/audio_native
+
+      - name: Download bundled FFmpeg Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-linux-x86_64
+          path: Audio/resources/natives
+
+      - name: Download bundled FFmpeg Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-windows-x86_64
+          path: Audio/resources/natives
+
+      - name: Ensure Unix execute bit on bundled binaries
+        run: |
+          chmod 755 Audio/resources/natives/ffmpeg
+
+      - name: Restore & Publish Audio plugin (bundled with AudioNative + FFmpeg)
+        run: |
+          dotnet publish Audio/Audio.csproj -c Release
+
+      - name: Upload packaged Audio plugin zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Audio-plugin
+          path: Audio/build/Audio.zip

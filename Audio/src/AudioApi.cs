@@ -20,85 +20,101 @@ using Audio.Decoders;
 using AudioApi;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using SwiftlyS2.Shared;
 
 namespace Audio;
 
-public class AudioApi : IAudioApi, IDisposable {
+public class AudioApi : IAudioApi, IDisposable
+{
+  private readonly AudioManager _audioManager;
+  private readonly IOptionsMonitor<AudioConfig> _config;
+  private readonly ILogger<AudioApi> _logger;
+  private readonly FFMpegDecoder _ffmpegDecoder;
+  private readonly IDisposable? _configChangeRegistration;
+  private bool _disposed;
 
-  private AudioManager AudioManager { get; set; }
-  private IOptionsMonitor<AudioConfig> Config { get; set; }
-  private bool _disposed = false;
-  private ILogger<AudioApi> Logger { get; set; }
-  private IPcmDecoder Decoder { get => Config.CurrentValue.UseFFMpeg ? new FFMpegDecoder() : new NativeDecoder(); }
-
-  private void ThrowIfDisposed() {
-    if (_disposed) {
+  private void ThrowIfDisposed()
+  {
+    if (_disposed)
+    {
       throw new ObjectDisposedException(nameof(AudioApi));
     }
   }
 
-  public AudioApi(AudioManager audioManager, IOptionsMonitor<AudioConfig> config, ILogger<AudioApi> logger) {
-    Logger = logger;
-    AudioManager = audioManager;
-    Config = config;
-    Logger.LogInformation("Using {Decoder} decoder.", Config.CurrentValue.UseFFMpeg ? "FFMpeg" : "Native");
-    Config.OnChange((config) => {
-      Logger.LogInformation("Using {Decoder} decoder.", config.UseFFMpeg ? "FFMpeg" : "Native");
+  public AudioApi(ISwiftlyCore core, AudioManager audioManager, IOptionsMonitor<AudioConfig> config, ILogger<AudioApi> logger)
+  {
+    _logger = logger;
+    _audioManager = audioManager;
+    _config = config;
+
+    var initial = _config.CurrentValue;
+    _ffmpegDecoder = new FFMpegDecoder(core.PluginPath, initial.FFMpegPath, initial.PreferSystemFFMpeg);
+    _logger.LogInformation("Using FFmpeg decoder ({Source}: {Binary}).", _ffmpegDecoder.ResolvedSource, _ffmpegDecoder.ResolvedBinary);
+
+    _configChangeRegistration = _config.OnChange(cfg =>
+    {
+      _ffmpegDecoder.Configure(cfg.FFMpegPath, cfg.PreferSystemFFMpeg);
+      _logger.LogInformation("Updated FFmpeg decoder ({Source}: {Binary}).", _ffmpegDecoder.ResolvedSource, _ffmpegDecoder.ResolvedBinary);
     });
   }
 
-  public void Dispose() {
+  public void Dispose()
+  {
+    _configChangeRegistration?.Dispose();
     _disposed = true;
   }
 
-  public IAudioChannelController UseChannel(string id) {
+  public IAudioChannelController UseChannel(string id)
+  {
     ThrowIfDisposed();
-    return AudioManager.UseChannel(id);
+    return _audioManager.UseChannel(id);
   }
 
-  public void AddCustomChannel(IAudioChannel channel) {
+  public void AddCustomChannel(IAudioChannel channel)
+  {
     ThrowIfDisposed();
-    AudioManager.AddCustomChannel(channel);
+    _audioManager.AddCustomChannel(channel);
   }
 
-  public void RemoveCustomChannel(IAudioChannel channel) {
+  public void RemoveCustomChannel(IAudioChannel channel)
+  {
     ThrowIfDisposed();
-    AudioManager.RemoveCustomChannel(channel);
+    _audioManager.RemoveCustomChannel(channel);
   }
 
   public IAudioSource Decode(byte[] data)
   {
     ThrowIfDisposed();
-    return new AudioSource(Decoder.Decode(data));
+    return new AudioSource(_ffmpegDecoder.Decode(data));
   }
 
   public async Task<IAudioSource> DecodeAsync(byte[] data)
   {
     ThrowIfDisposed();
-    return new AudioSource(await Decoder.DecodeAsync(data));
+    return new AudioSource(await _ffmpegDecoder.DecodeAsync(data).ConfigureAwait(false));
   }
 
   public IAudioSource DecodeFromFile(string path)
   {
     ThrowIfDisposed();
-    return new AudioSource(Decoder.DecodeFromFile(path));
+    return new AudioSource(_ffmpegDecoder.DecodeFromFile(path));
   }
 
   public async Task<IAudioSource> DecodeFromFileAsync(string path)
   {
     ThrowIfDisposed();
-    return new AudioSource(await Decoder.DecodeFromFileAsync(path));
+    return new AudioSource(await _ffmpegDecoder.DecodeFromFileAsync(path).ConfigureAwait(false));
   }
 
   public IAudioSource DecodeFromUrl(Uri url)
   {
     ThrowIfDisposed();
-    return new AudioSource(Decoder.DecodeFromUrl(url));
+    return new AudioSource(_ffmpegDecoder.DecodeFromUrl(url));
   }
 
   public async Task<IAudioSource> DecodeFromUrlAsync(Uri url)
   {
     ThrowIfDisposed();
-    return new AudioSource(await Decoder.DecodeFromUrlAsync(url));
+    return new AudioSource(await _ffmpegDecoder.DecodeFromUrlAsync(url).ConfigureAwait(false));
   }
 }

@@ -4,3 +4,4 @@ obj/
 bin/
 BenchmarkDotNet.Artifacts/
 target/
+AudioNative/third_party/

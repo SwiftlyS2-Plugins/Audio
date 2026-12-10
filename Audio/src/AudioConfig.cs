@@ -18,7 +18,8 @@
 
 namespace Audio;
 
-public class AudioConfig {
+public class AudioConfig
+{
   /// <summary>
   /// The complexity of the Opus encoder.
   /// 0 is the lowest complexity and 10 is the highest.
@@ -29,11 +30,31 @@ public class AudioConfig {
   public int OpusComplexity { get; set; } = 10;
 
   /// <summary>
-  /// Whether to use FFMpeg to decode audio files.
-  /// If set to true, the audio files will be decoded using FFMpeg.
-  /// If set to false, the audio files will be decode by native rust decoder.
+  /// Whether to use OPUS_APPLICATION_RESTRICTED_LOWDELAY (pure CELT mode) instead of OPUS_APPLICATION_AUDIO.
+  /// Enabling this eliminates SILK/Hybrid CPU spikes on vocal/speech passages and lowers algorithmic latency,
+  /// with virtually transparent quality at >= 48-64 kbps music playback.
+  /// Disable if streaming very low bitrate (&lt;= 24-32 kbps) pure speech.
+  /// The default is true.
+  /// </summary>
+  public bool OpusLowDelay { get; set; } = true;
+
+  /// <summary>
+  /// Whether to load and attach the bundled native C++/ASM SwiftlyS2 extension (audio_native.so).
+  /// Automatically falls back to the optimized C# audio engine on unsupported platforms (e.g. Windows).
+  /// The default is true.
+  /// </summary>
+  public bool UseNativeExtension { get; set; } = true;
+
+  /// <summary>
+  /// Optional custom path to an ffmpeg executable or directory containing ffmpeg.
+  /// Leave empty to automatically use the bundled pure-audio ffmpeg (falling back to system PATH).
+  /// </summary>
+  public string FFMpegPath { get; set; } = string.Empty;
+
+  /// <summary>
+  /// When true, prefer ffmpeg from system PATH over the bundled pure-audio ffmpeg.
+  /// Useful if you need extra video/streaming formats not included in the minimal bundled build.
   /// The default is false.
   /// </summary>
-  public bool UseFFMpeg { get; set; } = false;
-
+  public bool PreferSystemFFMpeg { get; set; } = false;
 }

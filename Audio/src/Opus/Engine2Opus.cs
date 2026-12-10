@@ -16,113 +16,169 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Audio.Opus;
 
-public static class Engine2Opus {
-
-  [DllImport("engine2", EntryPoint = "opus_encoder_create")]
+public static class Engine2Opus
+{
+  [DllImport("engine2", EntryPoint = "opus_encoder_create", ExactSpelling = true)]
   private static extern OpusSafeHandle opus_encoder_create(int sampleRate, int channels, int application, out int error);
 
-  [DllImport("engine2", EntryPoint = "opus_encoder_destroy")]
+  [DllImport("engine2", EntryPoint = "opus_encoder_destroy", ExactSpelling = true)]
   private static extern void opus_encoder_destroy(IntPtr encoder);
 
-  [DllImport("engine2", EntryPoint = "opus_encode")]
+  [DllImport("engine2", EntryPoint = "opus_encode", ExactSpelling = true)]
   private static extern int opus_encode(IntPtr encoder, IntPtr input, int inputLength, IntPtr output, int outputLength);
 
-  [DllImport("engine2", EntryPoint = "opus_encode_float")]
+  [DllImport("engine2", EntryPoint = "opus_encode_float", ExactSpelling = true)]
   private static extern int opus_encode_float(IntPtr encoder, IntPtr input, int inputLength, IntPtr output, int outputLength);
 
-  [DllImport("engine2", EntryPoint = "opus_encoder_ctl")]
+  [DllImport("engine2", EntryPoint = "opus_encoder_ctl", ExactSpelling = true)]
   private static extern int opus_encoder_ctl(IntPtr encoder, int type, nint data);
 
-  public static OpusSafeHandle Create(int sampleRate, int channels, OpusApplication application) {
-    int error;
-    var handle = opus_encoder_create(sampleRate, channels, (int)application, out error);
-    OpusException.ThrowIfError("opus_encoder_create", error);
+  [DoesNotReturn]
+  [MethodImpl(MethodImplOptions.NoInlining)]
+  private static void ThrowOpusError(string functionName, int error)
+  {
+    throw new OpusException(functionName, error);
+  }
+
+  public static OpusSafeHandle Create(int sampleRate, int channels, OpusApplication application)
+  {
+    var handle = opus_encoder_create(sampleRate, channels, (int)application, out int error);
+    if (error < 0) ThrowOpusError("opus_encoder_create", error);
     return handle;
   }
 
-  internal static void Destroy(nint encoder) {
-    if (encoder != IntPtr.Zero) {
+  internal static void Destroy(nint encoder)
+  {
+    if (encoder != IntPtr.Zero)
+    {
       opus_encoder_destroy(encoder);
     }
   }
 
-  public static void SetEncoderCTL(OpusSafeHandle encoder, int request, nint data) {
+  [MethodImpl(MethodImplOptions.AggressiveInlining)]
+  internal static void SetEncoderCTLRaw(nint encoderHandle, int request, nint data)
+  {
+    int result = opus_encoder_ctl(encoderHandle, request, data);
+    if (result < 0) ThrowOpusError("opus_encoder_ctl", result);
+  }
+
+  public static void SetEncoderCTL(OpusSafeHandle encoder, int request, nint data)
+  {
     bool releaseHandle = false;
-    try {
+    try
+    {
       encoder.DangerousAddRef(ref releaseHandle);
-      var result = opus_encoder_ctl(encoder.DangerousGetHandle(), request, data);
-      OpusException.ThrowIfError("opus_encoder_ctl", result);
+      int result = opus_encoder_ctl(encoder.DangerousGetHandle(), request, data);
+      if (result < 0) ThrowOpusError("opus_encoder_ctl", result);
     }
-    finally {
-      if (releaseHandle) {
+    finally
+    {
+      if (releaseHandle)
+      {
         encoder.DangerousRelease();
       }
     }
   }
 
-  public static void Destroy(OpusSafeHandle encoder) {
+  public static void Destroy(OpusSafeHandle encoder)
+  {
     encoder.Dispose();
   }
 
-  public static int EncodeFloat(OpusSafeHandle encoder, ReadOnlySpan<float> input, int inputLength, Span<byte> output, int outputLength) {
-    if ((uint)inputLength > (uint)input.Length) {
+  [MethodImpl(MethodImplOptions.AggressiveInlining)]
+  internal static unsafe int EncodeFloatRaw(nint encoderHandle, ReadOnlySpan<float> input, int inputLength, Span<byte> output, int outputLength)
+  {
+    if ((uint)inputLength > (uint)input.Length)
+    {
       throw new ArgumentOutOfRangeException(nameof(inputLength));
     }
-    if ((uint)outputLength > (uint)output.Length) {
+    if ((uint)outputLength > (uint)output.Length)
+    {
+      throw new ArgumentOutOfRangeException(nameof(outputLength));
+    }
+
+    fixed (float* inputPtr = &MemoryMarshal.GetReference(input))
+    fixed (byte* outputPtr = &MemoryMarshal.GetReference(output))
+    {
+      int result = opus_encode_float(encoderHandle, (nint)inputPtr, inputLength, (nint)outputPtr, outputLength);
+      if (result < 0) ThrowOpusError("opus_encode_float", result);
+      return result;
+    }
+  }
+
+  public static int EncodeFloat(OpusSafeHandle encoder, ReadOnlySpan<float> input, int inputLength, Span<byte> output, int outputLength)
+  {
+    if ((uint)inputLength > (uint)input.Length)
+    {
+      throw new ArgumentOutOfRangeException(nameof(inputLength));
+    }
+    if ((uint)outputLength > (uint)output.Length)
+    {
       throw new ArgumentOutOfRangeException(nameof(outputLength));
     }
 
     bool releaseHandle = false;
-    unsafe {
-      try {
+    unsafe
+    {
+      try
+      {
         encoder.DangerousAddRef(ref releaseHandle);
-        fixed (float* inputPtr = input) {
-          fixed (byte* outputPtr = output) {
-          var result = opus_encode_float(encoder.DangerousGetHandle(), (nint)inputPtr, inputLength, (nint)outputPtr, outputLength);
-          OpusException.ThrowIfError("opus_encode_float", result);
+        fixed (float* inputPtr = &MemoryMarshal.GetReference(input))
+        fixed (byte* outputPtr = &MemoryMarshal.GetReference(output))
+        {
+          int result = opus_encode_float(encoder.DangerousGetHandle(), (nint)inputPtr, inputLength, (nint)outputPtr, outputLength);
+          if (result < 0) ThrowOpusError("opus_encode_float", result);
           return result;
-          }
         }
       }
-      finally {
-        if (releaseHandle) {
+      finally
+      {
+        if (releaseHandle)
+        {
           encoder.DangerousRelease();
         }
       }
     }
   }
 
-  public static int Encode(OpusSafeHandle encoder, ReadOnlySpan<short> input, int inputLength, Span<byte> output, int outputLength) {
-    if ((uint)inputLength > (uint)input.Length) {
+  public static int Encode(OpusSafeHandle encoder, ReadOnlySpan<short> input, int inputLength, Span<byte> output, int outputLength)
+  {
+    if ((uint)inputLength > (uint)input.Length)
+    {
       throw new ArgumentOutOfRangeException(nameof(inputLength));
     }
-    if ((uint)outputLength > (uint)output.Length) {
+    if ((uint)outputLength > (uint)output.Length)
+    {
       throw new ArgumentOutOfRangeException(nameof(outputLength));
     }
 
     bool releaseHandle = false;
-    unsafe {
-      try {
+    unsafe
+    {
+      try
+      {
         encoder.DangerousAddRef(ref releaseHandle);
-        fixed (short* inputPtr = input) {
-          fixed (byte* outputPtr = output) {
-          var result = opus_encode(encoder.DangerousGetHandle(), (nint)inputPtr, inputLength, (nint)outputPtr, outputLength);
-          OpusException.ThrowIfError("opus_encode", result);
+        fixed (short* inputPtr = &MemoryMarshal.GetReference(input))
+        fixed (byte* outputPtr = &MemoryMarshal.GetReference(output))
+        {
+          int result = opus_encode(encoder.DangerousGetHandle(), (nint)inputPtr, inputLength, (nint)outputPtr, outputLength);
+          if (result < 0) ThrowOpusError("opus_encode", result);
           return result;
-          }
         }
       }
-      finally {
-        if (releaseHandle) {
+      finally
+      {
+        if (releaseHandle)
+        {
           encoder.DangerousRelease();
         }
       }
     }
   }
-
-
 }

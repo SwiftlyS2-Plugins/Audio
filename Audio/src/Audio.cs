@@ -18,28 +18,30 @@
 
 using SwiftlyS2.Shared.Plugins;
 using SwiftlyS2.Shared;
+using SwiftlyS2.Shared.Events;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using AudioApi;
+using Audio.Native;
 using Microsoft.Extensions.Configuration;
-using SwiftlyS2.Shared.SchemaDefinitions;
 
 namespace Audio;
 
 [PluginMetadata(
   Id = "Audio",
-  Version = "1.0.6",
+  Version = "2.0.0",
   Name = "Audio",
   Author = "samyyc",
   Description = "A high performance VoIP audio lib for swiftlys2."
 )]
 public partial class Audio(ISwiftlyCore core) : BasePlugin(core)
 {
-
   private ServiceProvider? ServiceProvider { get; set; }
+  private AudioMainloop? _mainloop;
 
   public override void Load(bool hotReload)
   {
-
     Core.Configuration
       .InitializeJsonWithModel<AudioConfig>("config.jsonc", "Main")
       .Configure(builder =>
@@ -50,6 +52,12 @@ public partial class Audio(ISwiftlyCore core) : BasePlugin(core)
     var collection = new ServiceCollection();
     collection
       .AddSwiftly(Core)
+      .AddSingleton<NativeAudioBackend>(sp =>
+      {
+        var cfg = sp.GetRequiredService<IOptionsMonitor<AudioConfig>>().CurrentValue;
+        var logger = sp.GetRequiredService<ILogger<NativeAudioBackend>>();
+        return NativeAudioBackend.TryAttach(Core, cfg.UseNativeExtension, logger);
+      })
       .AddSingleton<AudioManager>()
       .AddSingleton<AudioApi>()
       .AddSingleton<AudioMainloop>();
@@ -60,55 +68,44 @@ public partial class Audio(ISwiftlyCore core) : BasePlugin(core)
 
     ServiceProvider = collection.BuildServiceProvider();
 
-    var mainloop = ServiceProvider.GetRequiredService<AudioMainloop>();
+    _mainloop = ServiceProvider.GetRequiredService<AudioMainloop>();
 
     if (hotReload)
     {
-      mainloop.IsRunning = true;
+      _mainloop.IsRunning = true;
     }
 
-    Core.Event.OnMapLoad += (map) =>
-    {
-      mainloop.IsRunning = true;
-    };
+    Core.Event.OnMapLoad += OnMapLoad;
+    Core.Event.OnMapUnload += OnMapUnload;
+  }
 
-    Core.Event.OnMapUnload += (map) =>
+  private void OnMapLoad(IOnMapLoadEvent @event)
+  {
+    if (_mainloop is not null)
     {
-      mainloop.IsRunning = false;
-    };
+      _mainloop.IsRunning = true;
+    }
+  }
+
+  private void OnMapUnload(IOnMapUnloadEvent @event)
+  {
+    if (_mainloop is not null)
+    {
+      _mainloop.IsRunning = false;
+    }
   }
 
   public override void Unload()
   {
-    ServiceProvider!.Dispose();
+    Core.Event.OnMapLoad -= OnMapLoad;
+    Core.Event.OnMapUnload -= OnMapUnload;
+    _mainloop = null;
+    ServiceProvider?.Dispose();
+    ServiceProvider = null;
   }
 
   public override void ConfigureSharedInterface(IInterfaceManager interfaceManager)
   {
-    CBaseTrigger trigger = null!;
     interfaceManager.AddSharedInterface<IAudioApi, AudioApi>("audio", ServiceProvider!.GetRequiredService<AudioApi>());
   }
-
-  // public override void UseSharedInterface(IInterfaceManager interfaceManager)
-  // {
-  //     var api = interfaceManager.GetSharedInterface<IAudioApi>("audio");
-  //     var channel = api.UseChannel("test");
-  //     channel.SetSource(api.DecodeFromFile("E:/p.mp3"));
-  //     channel.SetVolumeToAll(0.5f);
-  //     channel.PlayToAll();
-  // }
-
-
-  // [Command("test4")]
-  // public void Test3(ICommandContext context) {
-  //   var api = ServiceProvider!.GetRequiredService<AudioApi>();
-  //   var channel = api.UseChannel("test");
-
-  // Console.WriteLine("Source decoded4");
-  // var source = api.DecodeFromFile("E:/p.mp3");
-  // Console.WriteLine("Source decoded");
-  // channel.SetSource(source);
-  // channel.PlayToAll();
-  // }
-
 }

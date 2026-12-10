@@ -33,19 +33,35 @@ The configuration keys are as follows.
 
 ### `OpusComplexity`
 
-Control the complexity of opus encoder, ranging from 0 to 10 ( 10 by default ).
+Control the complexity of opus encoder, ranging from 0 to 10 ( `10` by default ).
 
 The higher the complexity is, the better the encoding quality but the slower the encoding speed.
 
-You can try to lower this if you experience audio lag.
+You can try to lower this (e.g. `5`) if you experience audio lag.
 
-### `UseFFMpeg`
+### `OpusLowDelay`
 
-Whether to use ffmpeg as the pcm decoder, set to `false` by default.
+Whether to use `OPUS_APPLICATION_RESTRICTED_LOWDELAY` (pure CELT mode) instead of `OPUS_APPLICATION_AUDIO` ( `true` by default ).
 
-Only enable this if you have correct ffmpeg executable installed and it exists in PATH.
+Enabling this eliminates SILK/Hybrid CPU spikes on vocal/speech passages and lowers algorithmic latency with virtually transparent quality for >= 48–64 kbps music. Set to `false` only if streaming very low bitrate (<= 24–32 kbps) pure speech.
 
-Otherwise the native rust pcm decoder will be used.
+### `UseNativeExtension`
+
+Whether to automatically load and attach the bundled native C++/ASM SwiftlyS2 extension (`resources/extensions/audio_native/`) ( `true` by default ).
+
+On Linux, the native extension is **bundled directly inside the plugin** and automatically loaded/unloaded by `Audio` via `Core.Extension.LoadFromPath` / `UnloadFromPath` — no manual copy to `addons/swiftlys2/extensions/` is required. The universal SSE2-safe loader (`audio_native.so`) detects CPU instruction sets (`CPUID` + `XCR0`) at runtime and loads the optimal backend (`avx2` -> `compat`, both with runtime AVX-512F/AVX2/SSE2/Scalar ASM mixer dispatch and static hidden `libopus 1.5.2`) with zero symbol conflict against `libengine2.so`. If unavailable (e.g. on Windows), the plugin automatically falls back to the optimized C# engine.
+
+### `FFMpegPath`
+
+Optional custom path to an `ffmpeg` executable or directory containing `ffmpeg` (empty by default).
+
+Leave empty to automatically use the plugin's bundled pure-audio static `ffmpeg` (`resources/natives/ffmpeg` on Linux / `ffmpeg.exe` on Windows — supports MP3, AAC/M4A/MP4, Opus, Vorbis/OGG, FLAC, ALAC, WAV, AIFF, WebM/MKV, WMA, AC3, DTS, etc., with zero system installation required), falling back to system `PATH` if unavailable.
+
+### `PreferSystemFFMpeg`
+
+When `true`, prefer `ffmpeg` from system `PATH` over the bundled pure-audio `ffmpeg` ( `false` by default ).
+
+Useful if you need exotic video codecs or streaming protocols not enabled in the minimal bundled build.
 
 ## API Example
 

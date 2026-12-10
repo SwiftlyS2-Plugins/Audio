@@ -32,8 +32,7 @@ public class EncoderBenchmark
 {
   private AudioManager? audioManager;
 
-  private FFMpegDecoder ffmpegDecoder;
-  private NativeDecoder nativeDecoder;
+  private FFMpegDecoder ffmpegDecoder = null!;
 
   [GlobalSetup]
   public void Setup()
@@ -45,7 +44,6 @@ public class EncoderBenchmark
     var track1 = audioManager.UseChannel("track1");
     var track2 = audioManager.UseChannel("track2");
     ffmpegDecoder = new FFMpegDecoder();
-    nativeDecoder = new NativeDecoder();
     track1.ResetAll();
     track1.SetSource(source);
     track2.ResetAll();
@@ -59,20 +57,5 @@ public class EncoderBenchmark
   public void FFMpegDecode()
   {
     ffmpegDecoder.DecodeFromFile("E:/CRYCHIC - 春日影.mp3");
-  }
-
-  [Benchmark]
-  public void NativeDecode()
-  {
-    nativeDecoder.DecodeFromFile("E:/CRYCHIC - 春日影.mp3");
-  // [Benchmark]
-  // public void Encode()
-  // {
-  //   for (int i = 0; i < 64; i++)
-  //   {
-  //     audioManager.GetFrameAsOpus(i, new byte[AudioConstants.MainloopBufferSize]);
-  //     audioManager.GetFrameAsOpus(i, new byte[AudioConstants.MainloopBufferSize]);
-
-  //   }
   }
 }
