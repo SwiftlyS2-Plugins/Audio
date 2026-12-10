@@ -93,7 +93,6 @@ function(add_audio_native_tier TIER_NAME)
         src/asm/audio_mixer_x86_64.S
         src/audio_mixer.cpp
         src/engine2_opus.cpp
-        src/config_loader.cpp
         src/work_pool.cpp
         src/voice_proto.cpp
         src/telemetry.cpp
@@ -167,6 +166,8 @@ function(add_audio_native_tier TIER_NAME)
         m
     )
     target_link_options(${BACKEND_TARGET} PRIVATE
+        -static-libstdc++
+        -static-libgcc
         -Wl,-z,noexecstack
         -Wl,--gc-sections
         -Wl,-Bsymbolic
@@ -194,9 +195,6 @@ add_audio_native_tier(avx2 ${AVX2_ISA_FLAGS})
 
 add_custom_target(audio_native_dist ALL
     DEPENDS audio_native_loader audio_native_compat audio_native_avx2
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/audio_native.json"
-            "${DIST_DIR}/audio_native.json"
 )
 
 # ============================================================================

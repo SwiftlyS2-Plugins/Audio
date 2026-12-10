@@ -1,6 +1,5 @@
 #include "audio_engine.h"
 #include "audio_mixer.h"
-#include "config_loader.h"
 #include "engine2_opus.h"
 #include "spsc_queue.h"
 #include "voice_proto.h"
@@ -412,27 +411,6 @@ void TestVoiceDataProto() {
     std::printf("[PASS] CSVCMsg_VoiceData hand-written wire encoding & MessageLite parse verified\n");
 }
 
-void TestConfigLoader() {
-    const char* p = "/tmp/test_audio_native_cfg.json";
-    {
-        std::ofstream f(p);
-        f << "{\n"
-          << "  \"opus_complexity\": 5,\n"
-          << "  \"opus_low_delay\": false,\n"
-          << "  \"opus_backend\": \"static\",\n"
-          << "  \"native_isa\": \"avx2\"\n"
-          << "}\n";
-    }
-    NativeAudioConfig cfg{};
-    CHECK(LoadNativeAudioConfig(p, cfg), "LoadNativeAudioConfig succeeded");
-    CHECK(cfg.opus_complexity == 5, "cfg.opus_complexity == 5");
-    CHECK(cfg.opus_low_delay == false, "cfg.opus_low_delay == false");
-    CHECK(cfg.opus_backend == "static", "cfg.opus_backend == static");
-    CHECK(cfg.native_isa == "avx2", "cfg.native_isa == avx2");
-    std::remove(p);
-    std::printf("[PASS] audio_native.json config loader verified\n");
-}
-
 class MockVoiceTransport final : public IVoiceTransport {
 public:
     struct SentRecord {
@@ -687,15 +665,12 @@ int main(int argc, char** argv) {
     TestSpscQueue();
     TestLatencyRingConcurrentReset();
     TestVoiceDataProto();
-    TestConfigLoader();
 
     const char* engine2_path = nullptr;
     if (argc > 1) {
         engine2_path = argv[1];
     } else if (const char* env = std::getenv("ENGINE2_SO_PATH")) {
         engine2_path = env;
-    } else if (std::filesystem::exists("/opt/cs2server/cs2/game/bin/linuxsteamrt64/libengine2.so")) {
-        engine2_path = "/opt/cs2server/cs2/game/bin/linuxsteamrt64/libengine2.so";
     }
 
     TestStaticOpus152AndCrossDecode(engine2_path);

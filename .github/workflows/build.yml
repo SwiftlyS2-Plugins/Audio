@@ -9,16 +9,11 @@ on:
 
 jobs:
   build-audio-native-linux:
-    name: Build AudioNative Linux (Debian 11 / SteamRT Sniper ABI)
+    name: Build AudioNative Linux (manylinux_2_28 / glibc 2.28+)
     runs-on: ubuntu-latest
     container:
-      image: debian:bullseye
+      image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
-      - name: Install build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates binutils git
-
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -28,7 +23,7 @@ jobs:
           path: |
             AudioNative/third_party
             AudioNative/build/deps
-          key: audio-native-deps-bullseye-opus152-pblite3218-v1
+          key: audio-native-deps-manylinux228-opus152-pblite3218-v1
 
       - name: Build static hidden libopus 1.5.2 & libprotobuf-lite 3.21.8
         run: |

@@ -2,7 +2,6 @@
 
 #include "audio_mixer.h"
 #include "audio_native_api.h"
-#include "config_loader.h"
 #include "engine2_opus.h"
 #include "spsc_queue.h"
 #include "telemetry.h"
@@ -149,7 +148,6 @@ public:
         bool start_worker = true,
         std::string* err_out = nullptr);
 
-    void ApplyConfig(const NativeAudioConfig& cfg);
     void Shutdown();
 
     void SetRunning(bool running) noexcept { running_.store(running, std::memory_order_release); }

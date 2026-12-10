@@ -1,31 +1,13 @@
 #include "cs2_bridge.h"
-#include "config_loader.h"
 #include "voice_proto.h"
 
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 
 namespace audio_ext {
 
 namespace {
-
-std::string ResolveConfigPath() {
-    Dl_info dli{};
-    if (dladdr(reinterpret_cast<const void*>(&ResolveConfigPath), &dli) == 0 || !dli.dli_fname) {
-        return {};
-    }
-    std::string path(dli.dli_fname);
-    const size_t slash1 = path.find_last_of('/');
-    if (slash1 == std::string::npos) return {};
-    std::string dir = path.substr(0, slash1);
-    const size_t slash2 = dir.find_last_of('/');
-    if (slash2 != std::string::npos && dir.substr(slash2 + 1) == "backends") {
-        return dir.substr(0, slash2) + "/audio_native.json";
-    }
-    return dir + "/audio_native.json";
-}
 
 // --- Shared C ABI forwarding functions ---
 int32_t Api_SetRunning(int32_t running) {
@@ -305,13 +287,6 @@ bool Cs2Bridge::Initialize(const sw_memory_00001* memory, const sw_shared_00001*
         std::fprintf(stderr, "[audio_native] AudioEngine::Init failed: %s\n", err.c_str());
         Shutdown();
         return false;
-    }
-
-    // Load optional audio_native.json configuration if present alongside audio_native.so.
-    const std::string cfg_path = ResolveConfigPath();
-    NativeAudioConfig cfg{};
-    if (!cfg_path.empty() && LoadNativeAudioConfig(cfg_path.c_str(), cfg)) {
-        engine_.ApplyConfig(cfg);
     }
 
     SeedOnlinePlayersFromEngine();

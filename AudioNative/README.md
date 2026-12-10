@@ -13,7 +13,6 @@ Bundled automatically inside the plugin at `Audio/resources/extensions/audio_nat
 ```text
 resources/extensions/audio_native/
 ├── audio_native.so                   # Universal x86-64-v1 (SSE2-only) CPUID/XCR0 loader
-├── audio_native.json                 # Optional defaults (opus_complexity, opus_low_delay, native_isa)
 └── backends/
     ├── audio_native_compat.so        # x86-64-v1 baseline + Opus RTCD + AVX512/AVX2/SSE2/Scalar ASM mixer
     └── audio_native_avx2.so          # AVX2+FMA+BMI2 (x86-64-v3) + PRESUME_AVX2 libopus 1.5.2 + AVX512/AVX2/SSE2/Scalar ASM mixer

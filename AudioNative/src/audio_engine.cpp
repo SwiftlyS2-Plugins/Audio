@@ -500,19 +500,6 @@ bool AudioEngine::Init(
     return true;
 }
 
-void AudioEngine::ApplyConfig(const NativeAudioConfig& cfg) {
-    if (cfg.opus_backend == "engine2") {
-        (void)SetOpusBackend(OpusBackendKind::Engine2);
-    } else {
-        (void)SetOpusBackend(OpusBackendKind::Static);
-    }
-    (void)SetOpusApplication(cfg.opus_low_delay ? kOpusApplicationRestrictedLowdelay : kOpusApplicationAudio);
-    (void)SetOpusComplexity(cfg.opus_complexity);
-    (void)SetOpusSignal(kOpusAuto);
-    (void)SetOpusPredictionDisabled(0);
-    (void)SetOpusBitrate(0);
-}
-
 void AudioEngine::Shutdown() {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) {
         return;

@@ -31,11 +31,10 @@ static uint64_t read_xcr0_guarded(void) {
 
 typedef struct cpu_isa_caps {
     int has_v3_avx2;
-    int has_v4_avx512;
 } cpu_isa_caps;
 
 static cpu_isa_caps detect_cpu_caps(void) {
-    cpu_isa_caps caps = {0, 0};
+    cpu_isa_caps caps = {0};
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
 
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) {
@@ -57,7 +56,6 @@ static cpu_isa_caps detect_cpu_caps(void) {
 
     const uint64_t xcr0 = read_xcr0_guarded();
     const int os_ymm = (xcr0 & 0x6ull) == 0x6ull;
-    const int os_zmm = (xcr0 & 0xE6ull) == 0xE6ull;
     if (!os_ymm) {
         return caps;
     }
@@ -73,51 +71,14 @@ static cpu_isa_caps detect_cpu_caps(void) {
     }
 
     __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
-    const int has_bmi1     = (ebx & (1u << 3))  != 0;
-    const int has_avx2     = (ebx & (1u << 5))  != 0;
-    const int has_bmi2     = (ebx & (1u << 8))  != 0;
-    const int has_avx512f  = (ebx & (1u << 16)) != 0;
-    const int has_avx512dq = (ebx & (1u << 17)) != 0;
-    const int has_avx512cd = (ebx & (1u << 28)) != 0;
-    const int has_avx512bw = (ebx & (1u << 30)) != 0;
-    const int has_avx512vl = (ebx & (1u << 31)) != 0;
+    const int has_bmi1 = (ebx & (1u << 3)) != 0;
+    const int has_avx2 = (ebx & (1u << 5)) != 0;
+    const int has_bmi2 = (ebx & (1u << 8)) != 0;
 
     if (has_bmi1 && has_bmi2 && has_avx2) {
         caps.has_v3_avx2 = 1;
-        if (os_zmm && has_avx512f && has_avx512dq && has_avx512cd && has_avx512bw && has_avx512vl) {
-            caps.has_v4_avx512 = 1;
-        }
     }
     return caps;
-}
-
-static void read_config_native_isa(const char* dir, char* out, size_t out_sz) {
-    char cfg_path[PATH_MAX];
-    if (snprintf(cfg_path, sizeof(cfg_path), "%s/audio_native.json", dir) >= (int)sizeof(cfg_path)) {
-        return;
-    }
-    FILE* f = fopen(cfg_path, "rb");
-    if (!f) {
-        return;
-    }
-    char buf[8192];
-    const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-
-    const char* key = strstr(buf, "\"native_isa\"");
-    if (!key) return;
-    const char* colon = strchr(key + 12, ':');
-    if (!colon) return;
-    const char* p = colon + 1;
-    while (*p && isspace((unsigned char)*p)) ++p;
-    if (*p != '"') return;
-    ++p;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < out_sz) {
-        out[i++] = (char)tolower((unsigned char)*p++);
-    }
-    out[i] = '\0';
 }
 
 static void* try_load_tier(const char* dir, const char* tier) {
@@ -172,8 +133,6 @@ SW_API int32_t sw_extension_init(const sw_init_context* ctx) {
             ++i;
         }
         desired[i] = '\0';
-    } else {
-        read_config_native_isa(dir, desired, sizeof(desired));
     }
 
     const char* chosen = NULL;
@@ -214,8 +173,8 @@ SW_API int32_t sw_extension_init(const sw_init_context* ctx) {
         return SW_E_FAILED;
     }
 
-    printf("[audio_native_loader] CPU caps: v3_avx2=%d v4_avx512=%d desired=%s -> loading backend '%s'\n",
-           caps.has_v3_avx2, caps.has_v4_avx512, desired, chosen);
+    printf("[audio_native_loader] CPU caps: v3_avx2=%d desired=%s -> loading backend '%s'\n",
+           caps.has_v3_avx2, desired, chosen);
     fflush(stdout);
 
     g_backend_handle = handle;
