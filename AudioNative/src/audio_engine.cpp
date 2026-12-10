@@ -3,11 +3,7 @@
 
 #include <algorithm>
 #include <bit>
-#include <cctype>
-#include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -27,38 +23,15 @@ inline uint32_t NormalizeFloatBits(float v) noexcept {
     return bits == 0x80000000u ? 0u : bits;
 }
 
-std::string ToLowerStr(const char* s) {
-    std::string out(s ? s : "");
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
-
 } // namespace
-
-const char* PerfModeName(PerfMode mode) noexcept {
-    switch (mode) {
-        case PerfMode::Quality: return "quality";
-        case PerfMode::Balanced: return "balanced";
-        case PerfMode::Performance: return "performance";
-        case PerfMode::Extreme: return "extreme";
-        default: return "balanced";
-    }
-}
-
-bool ParsePerfMode(const char* name, PerfMode& out) noexcept {
-    if (!name || name[0] == '\0') return false;
-    const std::string s = ToLowerStr(name);
-    if (s == "quality") { out = PerfMode::Quality; return true; }
-    if (s == "balanced") { out = PerfMode::Balanced; return true; }
-    if (s == "performance" || s == "perf") { out = PerfMode::Performance; return true; }
-    if (s == "extreme") { out = PerfMode::Extreme; return true; }
-    return false;
-}
 
 const char* NativeIsaTierName() noexcept {
     return AUDIO_NATIVE_TIER_NAME;
+}
+
+const char* StaticOpusVersion() noexcept {
+    const char* v = opus_get_version_string();
+    return v ? v : "libopus";
 }
 
 // ============================================================================
@@ -87,30 +60,6 @@ std::shared_ptr<NativeAudioSource> NativeAudioSource::FromBytes(const uint8_t* b
     const size_t usable_samples = static_cast<size_t>(src->frame_count) * static_cast<size_t>(kFrameSize);
     src->samples.resize(usable_samples);
     std::memcpy(src->samples.data(), bytes, usable_samples * sizeof(float));
-    return src;
-}
-
-std::shared_ptr<NativeAudioSource> NativeAudioSource::FromFile(const char* path) {
-    if (!path || path[0] == '\0') {
-        return nullptr;
-    }
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
-        return nullptr;
-    }
-    const std::streamsize sz = f.tellg();
-    if (sz < static_cast<std::streamsize>(AUDIO_NATIVE_FRAME_BYTES)) {
-        return nullptr;
-    }
-    f.seekg(0, std::ios::beg);
-    const size_t frame_count = static_cast<size_t>(sz) / static_cast<size_t>(AUDIO_NATIVE_FRAME_BYTES);
-    const size_t usable_samples = frame_count * static_cast<size_t>(kFrameSize);
-    auto src = std::make_shared<NativeAudioSource>();
-    src->frame_count = static_cast<int32_t>(frame_count);
-    src->samples.resize(usable_samples);
-    if (!f.read(reinterpret_cast<char*>(src->samples.data()), static_cast<std::streamsize>(usable_samples * sizeof(float)))) {
-        return nullptr;
-    }
     return src;
 }
 
@@ -428,12 +377,7 @@ AudioEngine::~AudioEngine() {
     Shutdown();
 }
 
-bool AudioEngine::Init(
-    IVoiceTransport* transport,
-    const char* explicit_engine2_path,
-    bool start_worker,
-    std::string* err_out)
-{
+bool AudioEngine::Init(IVoiceTransport* transport, bool start_worker, std::string* err_out) {
     if (initialized_.load(std::memory_order_acquire)) {
         return true;
     }
@@ -443,27 +387,6 @@ bool AudioEngine::Init(
     }
 
     (void)GetMixerDispatch();
-
-    // Load hidden static libopus 1.5.2 (primary) and also probe libengine2.so (optional A/B backend).
-    std::string static_err;
-    const bool has_static = LoadStaticOpus(static_opus_api_, &static_err);
-
-    std::string eng_err;
-    const bool has_engine2 = LoadEngine2Opus(engine2_opus_api_, explicit_engine2_path, &eng_err);
-
-    if (!has_static && !has_engine2) {
-        if (err_out) {
-            *err_out = "No Opus backend available (static: " + static_err + "; engine2: " + eng_err + ")";
-        }
-        return false;
-    }
-
-    active_backend_.store(
-        has_static ? OpusBackendKind::Static : OpusBackendKind::Engine2,
-        std::memory_order_release);
-
-    // Default recommended mode: Balanced (LOWDELAY, C5, pred=0).
-    SetMode(PerfMode::Balanced);
 
     transport_ = transport;
     stop_worker_.store(false, std::memory_order_release);
@@ -475,8 +398,6 @@ bool AudioEngine::Init(
             if (err_out) *err_out = "Failed to create timerfd/eventfd";
             if (timer_fd_ >= 0) { close(timer_fd_); timer_fd_ = -1; }
             if (stop_event_fd_ >= 0) { close(stop_event_fd_); stop_event_fd_ = -1; }
-            UnloadEngine2Opus(engine2_opus_api_);
-            UnloadEngine2Opus(static_opus_api_);
             return false;
         }
 
@@ -488,8 +409,6 @@ bool AudioEngine::Init(
             if (err_out) *err_out = "timerfd_settime failed";
             close(timer_fd_); timer_fd_ = -1;
             close(stop_event_fd_); stop_event_fd_ = -1;
-            UnloadEngine2Opus(engine2_opus_api_);
-            UnloadEngine2Opus(static_opus_api_);
             return false;
         }
 
@@ -534,20 +453,13 @@ void AudioEngine::Shutdown() {
         }
     }
 
-    // Destroy every lazily allocated encoder using the EXACT backend that created it.
     for (auto& slot : encoders_) {
         std::lock_guard<std::mutex> lock(slot.mutex);
         if (slot.handle) {
-            const Engine2OpusApi& creator_api = ApiForBackend(slot.applied_backend);
-            if (creator_api.encoder_destroy) {
-                creator_api.encoder_destroy(slot.handle);
-            }
+            opus_encoder_destroy(slot.handle);
             slot.handle = nullptr;
             slot.applied_application = -1;
             slot.applied_complexity = -1;
-            slot.applied_signal = 0;
-            slot.applied_prediction_disabled = -1;
-            slot.applied_bitrate = -9999;
             slot.pending_reset.store(0, std::memory_order_relaxed);
         }
     }
@@ -567,14 +479,7 @@ void AudioEngine::Shutdown() {
         sources_.clear();
     }
 
-    bench_ch1_ = AUDIO_INVALID_HANDLE;
-    bench_ch2_ = AUDIO_INVALID_HANDLE;
-    bench_src1_ = AUDIO_INVALID_HANDLE;
-    bench_src2_ = AUDIO_INVALID_HANDLE;
-
     transport_ = nullptr;
-    UnloadEngine2Opus(engine2_opus_api_);
-    UnloadEngine2Opus(static_opus_api_);
 }
 
 void AudioEngine::WorkerThreadMain() {
@@ -607,50 +512,6 @@ void AudioEngine::WorkerThreadMain() {
     }
 }
 
-bool AudioEngine::SetMode(PerfMode mode) {
-    mode_.store(mode, std::memory_order_release);
-    switch (mode) {
-        case PerfMode::Quality:
-            application_.store(kOpusApplicationAudio, std::memory_order_release);
-            signal_.store(kOpusSignalMusic, std::memory_order_release);
-            complexity_.store(10, std::memory_order_release);
-            prediction_disabled_.store(0, std::memory_order_release);
-            break;
-        case PerfMode::Balanced:
-            application_.store(kOpusApplicationRestrictedLowdelay, std::memory_order_release);
-            signal_.store(kOpusAuto, std::memory_order_release);
-            complexity_.store(5, std::memory_order_release);
-            prediction_disabled_.store(0, std::memory_order_release);
-            break;
-        case PerfMode::Performance:
-            application_.store(kOpusApplicationRestrictedLowdelay, std::memory_order_release);
-            signal_.store(kOpusAuto, std::memory_order_release);
-            complexity_.store(2, std::memory_order_release);
-            prediction_disabled_.store(0, std::memory_order_release);
-            break;
-        case PerfMode::Extreme:
-            application_.store(kOpusApplicationRestrictedLowdelay, std::memory_order_release);
-            signal_.store(kOpusAuto, std::memory_order_release);
-            complexity_.store(0, std::memory_order_release);
-            prediction_disabled_.store(1, std::memory_order_release);
-            break;
-        default:
-            return false;
-    }
-    return true;
-}
-
-bool AudioEngine::SetOpusBackend(OpusBackendKind backend) {
-    if (backend == OpusBackendKind::Static && !static_opus_api_.IsLoaded()) {
-        return false;
-    }
-    if (backend == OpusBackendKind::Engine2 && !engine2_opus_api_.IsLoaded()) {
-        return false;
-    }
-    active_backend_.store(backend, std::memory_order_release);
-    return true;
-}
-
 bool AudioEngine::SetOpusComplexity(int32_t complexity) {
     if (complexity < 0 || complexity > 10) {
         return false;
@@ -660,38 +521,13 @@ bool AudioEngine::SetOpusComplexity(int32_t complexity) {
 }
 
 bool AudioEngine::SetOpusApplication(int32_t application) {
-    if (application != kOpusApplicationVoip &&
-        application != kOpusApplicationAudio &&
-        application != kOpusApplicationRestrictedLowdelay)
+    if (application != OPUS_APPLICATION_VOIP &&
+        application != OPUS_APPLICATION_AUDIO &&
+        application != OPUS_APPLICATION_RESTRICTED_LOWDELAY)
     {
         return false;
     }
     application_.store(application, std::memory_order_release);
-    return true;
-}
-
-bool AudioEngine::SetOpusSignal(int32_t signal) {
-    if (signal != kOpusAuto && signal != kOpusSignalVoice && signal != kOpusSignalMusic) {
-        return false;
-    }
-    signal_.store(signal, std::memory_order_release);
-    return true;
-}
-
-bool AudioEngine::SetOpusPredictionDisabled(int32_t disabled) {
-    prediction_disabled_.store(disabled ? 1 : 0, std::memory_order_release);
-    return true;
-}
-
-bool AudioEngine::SetOpusBitrate(int32_t bitrate_bps) {
-    if (bitrate_bps <= 0 || bitrate_bps == kOpusAuto) {
-        bitrate_.store(0, std::memory_order_release);
-        return true;
-    }
-    if (bitrate_bps < 6000 || bitrate_bps > 510000) {
-        return false;
-    }
-    bitrate_.store(bitrate_bps, std::memory_order_release);
     return true;
 }
 
@@ -721,18 +557,6 @@ void AudioEngine::SetPlayerOnline(int32_t slot, bool online) noexcept {
     }
 }
 
-void AudioEngine::SetOnlineMaskOverride(bool enabled, uint64_t mask) noexcept {
-    online_mask_override_value_.store(mask, std::memory_order_release);
-    online_mask_override_enabled_.store(enabled, std::memory_order_release);
-}
-
-uint64_t AudioEngine::GetEffectiveOnlineMask() const noexcept {
-    if (online_mask_override_enabled_.load(std::memory_order_acquire)) {
-        return online_mask_override_value_.load(std::memory_order_acquire);
-    }
-    return online_mask_.load(std::memory_order_acquire);
-}
-
 audio_source_handle AudioEngine::CreateSourceFloats(const float* samples, uint32_t sample_count) {
     auto src = NativeAudioSource::FromFloats(samples, sample_count);
     if (!src) return AUDIO_INVALID_HANDLE;
@@ -751,23 +575,15 @@ audio_source_handle AudioEngine::CreateSourceBytes(const uint8_t* bytes, uint32_
     return h;
 }
 
-audio_source_handle AudioEngine::CreateSourceFromFile(const char* path) {
-    auto src = NativeAudioSource::FromFile(path);
-    if (!src) return AUDIO_INVALID_HANDLE;
-    std::lock_guard<std::mutex> lock(sources_mutex_);
-    const audio_source_handle h = next_source_handle_++;
-    sources_.emplace(h, std::move(src));
-    return h;
-}
-
 void AudioEngine::DestroySource(audio_source_handle handle) {
+    if (handle == AUDIO_INVALID_HANDLE) return;
     std::lock_guard<std::mutex> lock(sources_mutex_);
     sources_.erase(handle);
 }
 
 int32_t AudioEngine::GetSourceFrameCount(audio_source_handle handle) const {
     auto src = FindSource(handle);
-    return src ? src->frame_count : -1;
+    return src ? src->frame_count : 0;
 }
 
 std::shared_ptr<const NativeAudioSource> AudioEngine::FindSource(audio_source_handle h) const {
@@ -786,23 +602,24 @@ std::shared_ptr<NativeAudioChannel> AudioEngine::FindChannel(audio_channel_handl
 
 audio_channel_handle AudioEngine::UseChannel(const char* id) {
     if (!id || id[0] == '\0') return AUDIO_INVALID_HANDLE;
+    std::string key(id);
     std::lock_guard<std::mutex> lock(channels_mutex_);
-    const std::string key(id);
-    if (auto it = channel_handles_by_id_.find(key); it != channel_handles_by_id_.end()) {
+    auto it = channel_handles_by_id_.find(key);
+    if (it != channel_handles_by_id_.end()) {
         return it->second;
     }
     const audio_channel_handle h = next_channel_handle_++;
     auto ch = std::make_shared<NativeAudioChannel>(key);
     channels_vec_.push_back(ch);
     channels_by_handle_.emplace(h, std::move(ch));
-    channel_handles_by_id_.emplace(key, h);
+    channel_handles_by_id_.emplace(std::move(key), h);
     return h;
 }
 
 bool AudioEngine::ChannelSetSource(audio_channel_handle ch_h, audio_source_handle src_h) {
     auto ch = FindChannel(ch_h);
     if (!ch) return false;
-    auto src = FindSource(src_h);
+    auto src = (src_h == AUDIO_INVALID_HANDLE) ? nullptr : FindSource(src_h);
     ch->SetSource(std::move(src));
     return true;
 }
@@ -924,147 +741,6 @@ bool AudioEngine::ChannelUnmuteAll(audio_channel_handle ch_h) {
     return true;
 }
 
-bool AudioEngine::BenchLoad(const char* ch1_path, const char* ch2_path) {
-    if (bench_ch1_ == AUDIO_INVALID_HANDLE) bench_ch1_ = UseChannel("ch1");
-    if (bench_ch2_ == AUDIO_INVALID_HANDLE) bench_ch2_ = UseChannel("ch2");
-    ChannelStopAll(bench_ch1_);
-    ChannelStopAll(bench_ch2_);
-
-    const audio_source_handle s1 = CreateSourceFromFile(ch1_path);
-    const audio_source_handle s2 = CreateSourceFromFile(ch2_path);
-    if (s1 == AUDIO_INVALID_HANDLE || s2 == AUDIO_INVALID_HANDLE) {
-        if (s1 != AUDIO_INVALID_HANDLE) DestroySource(s1);
-        if (s2 != AUDIO_INVALID_HANDLE) DestroySource(s2);
-        return false;
-    }
-
-    const audio_source_handle old1 = bench_src1_;
-    const audio_source_handle old2 = bench_src2_;
-    bench_src1_ = s1;
-    bench_src2_ = s2;
-
-    ChannelSetSource(bench_ch1_, bench_src1_);
-    ChannelSetSource(bench_ch2_, bench_src2_);
-
-    if (old1 != AUDIO_INVALID_HANDLE) DestroySource(old1);
-    if (old2 != AUDIO_INVALID_HANDLE) DestroySource(old2);
-    return true;
-}
-
-bool AudioEngine::BenchMode(const char* mode, const char* backend, int32_t bitrate_bps, const char* signal) {
-    PerfMode pm = PerfMode::Balanced;
-    if (!ParsePerfMode(mode, pm)) {
-        return false;
-    }
-    SetMode(pm);
-
-    if (backend && backend[0] != '\0') {
-        const std::string b = ToLowerStr(backend);
-        if (b == "static") {
-            if (!SetOpusBackend(OpusBackendKind::Static)) return false;
-        } else if (b == "engine2") {
-            if (!SetOpusBackend(OpusBackendKind::Engine2)) return false;
-        } else {
-            return false;
-        }
-    }
-
-    if (bitrate_bps >= 0) {
-        if (!SetOpusBitrate(bitrate_bps)) return false;
-    }
-
-    if (signal && signal[0] != '\0') {
-        const std::string sig = ToLowerStr(signal);
-        if (sig == "auto") {
-            (void)SetOpusSignal(kOpusAuto);
-        } else if (sig == "music") {
-            (void)SetOpusSignal(kOpusSignalMusic);
-        } else if (sig == "voice") {
-            (void)SetOpusSignal(kOpusSignalVoice);
-        } else {
-            return false;
-        }
-    }
-
-    OpusReset(-1);
-    return true;
-}
-
-bool AudioEngine::BenchStart(const char* workload) {
-    if (!workload || workload[0] == '\0') {
-        return false;
-    }
-    const std::string wl = ToLowerStr(workload);
-    if (bench_ch1_ == AUDIO_INVALID_HANDLE) bench_ch1_ = UseChannel("ch1");
-    if (bench_ch2_ == AUDIO_INVALID_HANDLE) bench_ch2_ = UseChannel("ch2");
-
-    // Stop both channels before mutating per-slot volumes/complexity so the worker never
-    // observes a half-updated transitional state.
-    ChannelStopAll(bench_ch1_);
-    ChannelStopAll(bench_ch2_);
-
-    {
-        std::lock_guard<std::mutex> lock(workload_mutex_);
-        current_workload_ = wl;
-    }
-
-    if (wl == "idle") {
-        return true;
-    }
-
-    // Phase 2 workload names preserve current audiobench_mode / backend / bitrate / signal!
-    if (wl == "uniform") {
-        ChannelSetVolumeAll(bench_ch1_, 0.70f);
-        ChannelSetVolumeAll(bench_ch2_, 0.50f);
-    } else if (wl == "groups4") {
-        for (int s = 0; s < kMaxPlayers; ++s) {
-            ChannelSetVolume(bench_ch1_, s, 0.25f + 0.20f * static_cast<float>(s % 4));
-        }
-        ChannelSetVolumeAll(bench_ch2_, 0.50f);
-    } else if (wl == "unique64") {
-        for (int s = 0; s < kMaxPlayers; ++s) {
-            ChannelSetVolume(bench_ch1_, s, 0.20f + 0.01f * static_cast<float>(s));
-            ChannelSetVolume(bench_ch2_, s, 0.85f - 0.01f * static_cast<float>(s));
-        }
-    }
-    // Backward-compatible Phase 1 aliases:
-    else if (wl == "uniform_c10") {
-        SetOpusComplexity(10);
-        ChannelSetVolumeAll(bench_ch1_, 0.70f);
-        ChannelSetVolumeAll(bench_ch2_, 0.50f);
-    } else if (wl == "groups4_c10") {
-        SetOpusComplexity(10);
-        for (int s = 0; s < kMaxPlayers; ++s) {
-            ChannelSetVolume(bench_ch1_, s, 0.25f + 0.20f * static_cast<float>(s % 4));
-        }
-        ChannelSetVolumeAll(bench_ch2_, 0.50f);
-    } else if (wl == "unique64_c10" || wl == "unique64_c5") {
-        SetOpusComplexity(wl == "unique64_c5" ? 5 : 10);
-        for (int s = 0; s < kMaxPlayers; ++s) {
-            ChannelSetVolume(bench_ch1_, s, 0.20f + 0.01f * static_cast<float>(s));
-            ChannelSetVolume(bench_ch2_, s, 0.85f - 0.01f * static_cast<float>(s));
-        }
-    } else {
-        return false;
-    }
-
-    ChannelUnmuteAll(bench_ch1_);
-    ChannelUnmuteAll(bench_ch2_);
-    ChannelPlayAll(bench_ch1_);
-    ChannelPlayAll(bench_ch2_);
-    return true;
-}
-
-bool AudioEngine::BenchStop() {
-    if (bench_ch1_ != AUDIO_INVALID_HANDLE) ChannelStopAll(bench_ch1_);
-    if (bench_ch2_ != AUDIO_INVALID_HANDLE) ChannelStopAll(bench_ch2_);
-    {
-        std::lock_guard<std::mutex> lock(workload_mutex_);
-        current_workload_ = "idle";
-    }
-    return true;
-}
-
 bool AudioEngine::HasAnyWorkFast() const noexcept {
     std::lock_guard<std::mutex> lock(channels_mutex_);
     for (const auto& ch : channels_vec_) {
@@ -1075,93 +751,46 @@ bool AudioEngine::HasAnyWorkFast() const noexcept {
     return false;
 }
 
-const Engine2OpusApi& AudioEngine::ApiForBackend(OpusBackendKind kind) const noexcept {
-    if (kind == OpusBackendKind::Engine2 && engine2_opus_api_.IsLoaded()) {
-        return engine2_opus_api_;
-    }
-    return static_opus_api_.IsLoaded() ? static_opus_api_ : engine2_opus_api_;
-}
-
-const Engine2OpusApi& AudioEngine::ActiveOpusApi() const noexcept {
-    return ApiForBackend(active_backend_.load(std::memory_order_acquire));
-}
-
-OpusEncoderOpaque* AudioEngine::GetOrCreateEncoderLocked(OpusEncoderSlot& slot, const Engine2OpusApi*& out_api) noexcept {
-    const OpusBackendKind desired_backend = active_backend_.load(std::memory_order_acquire);
+OpusEncoder* AudioEngine::GetOrCreateEncoderLocked(OpusEncoderSlot& slot) noexcept {
     const int32_t desired_app = application_.load(std::memory_order_acquire);
     const int32_t desired_c = complexity_.load(std::memory_order_acquire);
-    const int32_t desired_sig = signal_.load(std::memory_order_acquire);
-    const int32_t desired_pred = prediction_disabled_.load(std::memory_order_acquire);
-    const int32_t desired_br = bitrate_.load(std::memory_order_acquire);
 
-    const Engine2OpusApi& api = ApiForBackend(desired_backend);
-    out_api = &api;
-    if (!api.IsLoaded()) {
-        return nullptr;
-    }
-
-    if (slot.handle && (slot.applied_backend != desired_backend || slot.applied_application != desired_app)) {
-        const Engine2OpusApi& old_api = ApiForBackend(slot.applied_backend);
-        if (old_api.encoder_destroy) {
-            old_api.encoder_destroy(slot.handle);
-        }
+    if (slot.handle && slot.applied_application != desired_app) {
+        opus_encoder_destroy(slot.handle);
         slot.handle = nullptr;
         slot.applied_application = -1;
         slot.applied_complexity = -1;
-        slot.applied_signal = 0;
-        slot.applied_prediction_disabled = -1;
-        slot.applied_bitrate = -9999;
         slot.pending_reset.store(0, std::memory_order_relaxed);
     }
 
     if (!slot.handle) {
-        int err = 0;
-        slot.handle = api.encoder_create(
+        int err = OPUS_OK;
+        slot.handle = opus_encoder_create(
             AUDIO_NATIVE_SAMPLE_RATE,
             AUDIO_NATIVE_CHANNELS,
             desired_app,
             &err);
-        if (!slot.handle || err != kOpusOk) {
+        if (!slot.handle || err != OPUS_OK) {
             if (slot.handle) {
-                api.encoder_destroy(slot.handle);
+                opus_encoder_destroy(slot.handle);
                 slot.handle = nullptr;
             }
             return nullptr;
         }
-        slot.applied_backend = desired_backend;
         slot.applied_application = desired_app;
         slot.applied_complexity = -1;
-        slot.applied_signal = 0;
-        slot.applied_prediction_disabled = -1;
-        slot.applied_bitrate = -9999;
         slot.pending_reset.store(0, std::memory_order_relaxed);
     }
 
     if (slot.applied_complexity != desired_c) {
-        api.encoder_ctl(slot.handle, kOpusSetComplexityRequest, static_cast<int>(desired_c));
+        opus_encoder_ctl(slot.handle, OPUS_SET_COMPLEXITY(static_cast<int>(desired_c)));
         slot.applied_complexity = desired_c;
-    }
-
-    if (slot.applied_signal != desired_sig) {
-        api.encoder_ctl(slot.handle, kOpusSetSignalRequest, static_cast<int>(desired_sig));
-        slot.applied_signal = desired_sig;
-    }
-
-    if (slot.applied_prediction_disabled != desired_pred) {
-        api.encoder_ctl(slot.handle, kOpusSetPredictionDisabledRequest, static_cast<int>(desired_pred));
-        slot.applied_prediction_disabled = desired_pred;
-    }
-
-    if (slot.applied_bitrate != desired_br) {
-        const int br_arg = desired_br > 0 ? static_cast<int>(desired_br) : kOpusAuto;
-        api.encoder_ctl(slot.handle, kOpusSetBitrateRequest, br_arg);
-        slot.applied_bitrate = desired_br;
     }
 
     if (slot.pending_reset.load(std::memory_order_relaxed) != 0 &&
         slot.pending_reset.exchange(0, std::memory_order_acq_rel) != 0)
     {
-        api.encoder_ctl(slot.handle, kOpusResetState);
+        opus_encoder_ctl(slot.handle, OPUS_RESET_STATE);
     }
 
     return slot.handle;
@@ -1175,9 +804,6 @@ void AudioEngine::ProcessTick() {
     if (!HasAnyWorkFast()) {
         return;
     }
-
-    const FastClock& clk = telemetry_.Clock();
-    const uint64_t t0 = clk.NowTicks();
 
     channels_scratch_.clear();
     {
@@ -1195,10 +821,9 @@ void AudioEngine::ProcessTick() {
         snap_volumes_.resize(ch_len * kMaxPlayers, 1.0f);
     }
 
+    const uint64_t online_mask = GetOnlineMask();
     active_snaps_.clear();
     unpaused_refs_.clear();
-
-    const uint64_t online_mask = GetEffectiveOnlineMask();
     uint64_t channel_resets = 0;
 
     bool all_uniform = true;
@@ -1262,8 +887,6 @@ void AudioEngine::ProcessTick() {
 
     AssignEncoders(group_count);
 
-    const uint64_t t1 = clk.NowTicks();
-
     if (group_count < kParallelGroupThreshold) {
         for (int g = 0; g < group_count; ++g) {
             EncodeGroup(g);
@@ -1272,21 +895,13 @@ void AudioEngine::ProcessTick() {
         work_pool_.Run(group_count, &AudioEngine::EncodeGroupTrampoline, this);
     }
 
-    const uint64_t t2 = clk.NowTicks();
-
     const uint32_t section = ++section_number_;
     uint64_t msgs_built = 0;
     uint64_t frames_encoded = 0;
     uint64_t opus_bytes = 0;
-    uint64_t silk_hybrid_frames = 0;
-    uint64_t celt_frames = 0;
-    uint64_t max_mix_ticks = 0;
 
     for (int g = 0; g < group_count; ++g) {
         const EncodedGroupResult& res = group_results_[g];
-        if (res.mix_ticks > max_mix_ticks) {
-            max_mix_ticks = res.mix_ticks;
-        }
         if (res.packet_count <= 0) {
             continue;
         }
@@ -1294,8 +909,6 @@ void AudioEngine::ProcessTick() {
         const uint32_t total_bytes = res.offsets[res.packet_count - 1];
         frames_encoded += static_cast<uint64_t>(res.packet_count);
         opus_bytes += total_bytes;
-        silk_hybrid_frames += res.silk_hybrid_frames;
-        celt_frames += res.celt_frames;
 
         void* cmsg = nullptr;
         void* proto = nullptr;
@@ -1326,24 +939,10 @@ void AudioEngine::ProcessTick() {
         ref.channel->AdvanceFrames(kMaxPackets, ref.frame_count, ref.epoch);
     }
 
-    const uint64_t t3 = clk.NowTicks();
-
-    const uint64_t dedup_ticks = t1 - t0;
-    const uint64_t encode_wall_ticks = t2 - t1;
-    const uint64_t mix_wall_ticks = std::min(max_mix_ticks, encode_wall_ticks);
-    const uint64_t opus_only_ticks = encode_wall_ticks - mix_wall_ticks;
-    const uint64_t proto_enq_ticks = t3 - t2;
-
-    telemetry_.RecordWorkerTick(
-        clk.TicksToNs(t3 - t0),
-        clk.TicksToNs(dedup_ticks + mix_wall_ticks),
-        clk.TicksToNs(opus_only_ticks),
-        clk.TicksToNs(proto_enq_ticks),
-        msgs_built,
-        frames_encoded,
-        opus_bytes,
-        silk_hybrid_frames,
-        celt_frames);
+    audio_ticks_.fetch_add(1, std::memory_order_relaxed);
+    voice_msgs_built_.fetch_add(msgs_built, std::memory_order_relaxed);
+    opus_frames_encoded_.fetch_add(frames_encoded, std::memory_order_relaxed);
+    total_opus_bytes_.fetch_add(opus_bytes, std::memory_order_relaxed);
 }
 
 int AudioEngine::BuildGroups(int active_count, uint64_t union_audible_mask) {
@@ -1417,7 +1016,6 @@ int AudioEngine::BuildGroups(int active_count, uint64_t union_audible_mask) {
 bool AudioEngine::AreSlotsEqual(int active_count, int slot_a, int slot_b) const noexcept {
     const uint64_t bit_a = 1ull << slot_a;
     const uint64_t bit_b = 1ull << slot_b;
-
     for (int c = 0; c < active_count; ++c) {
         const ChannelSnapshot& ch = active_snaps_[c];
         const bool in_a = (ch.audible_mask & bit_a) != 0;
@@ -1427,9 +1025,7 @@ bool AudioEngine::AreSlotsEqual(int active_count, int slot_a, int slot_b) const 
 
         const int off = ch.snapshot_offset;
         if (snap_cursors_[off + slot_a] != snap_cursors_[off + slot_b]) return false;
-        if (NormalizeFloatBits(snap_volumes_[off + slot_a]) !=
-            NormalizeFloatBits(snap_volumes_[off + slot_b]))
-        {
+        if (NormalizeFloatBits(snap_volumes_[off + slot_a]) != NormalizeFloatBits(snap_volumes_[off + slot_b])) {
             return false;
         }
     }
@@ -1545,9 +1141,8 @@ void AudioEngine::EncodeGroup(int g) noexcept {
 
     OpusEncoderSlot& enc_slot = encoders_[work.encoder_id];
     std::lock_guard<std::mutex> enc_lock(enc_slot.mutex);
-    const Engine2OpusApi* api = nullptr;
-    OpusEncoderOpaque* enc = GetOrCreateEncoderLocked(enc_slot, api);
-    if (!enc || !api) {
+    OpusEncoder* enc = GetOrCreateEncoderLocked(enc_slot);
+    if (!enc) {
         group_results_[g] = EncodedGroupResult{};
         return;
     }
@@ -1559,16 +1154,10 @@ void AudioEngine::EncodeGroup(int g) noexcept {
     res.recipients_mask = work.member_mask;
     res.buffer_index = g;
     res.packet_count = 0;
-    res.mix_ticks = 0;
-    res.silk_hybrid_frames = 0;
-    res.celt_frames = 0;
 
-    const FastClock& clk = telemetry_.Clock();
     uint32_t offset = 0;
 
     for (int j = 0; j < kMaxPackets; ++j) {
-        const uint64_t tm0 = clk.NowTicks();
-
         const float* first_frame = nullptr;
         float first_vol = 0.0f;
         int mixed_count = 0;
@@ -1622,24 +1211,15 @@ void AudioEngine::EncodeGroup(int g) noexcept {
             pcm = mix_buf;
         }
 
-        res.mix_ticks += (clk.NowTicks() - tm0);
-
         const int32_t remaining = kGroupBufferBytes - static_cast<int32_t>(offset);
         if (remaining <= 0) {
             break;
         }
 
-        const int32_t encoded_len = api->encode_float(
+        const opus_int32 encoded_len = opus_encode_float(
             enc, pcm, kFrameSize, out_buf + offset, remaining);
         if (encoded_len <= 0) {
             break;
-        }
-
-        // RFC 6716 TOC byte: config = byte >> 3; 0..15 = SILK/Hybrid, 16..31 = CELT-only.
-        if ((out_buf[offset] >> 3) <= 15u) {
-            ++res.silk_hybrid_frames;
-        } else {
-            ++res.celt_frames;
         }
 
         offset += static_cast<uint32_t>(encoded_len);
@@ -1651,9 +1231,6 @@ void AudioEngine::EncodeGroup(int g) noexcept {
 }
 
 void AudioEngine::OnGameFrameDrain() noexcept {
-    const FastClock& clk = telemetry_.Clock();
-    const uint64_t t0 = clk.NowTicks();
-
     uint64_t sent = 0;
     if (!send_queue_.IsEmpty()) {
         QueuedVoiceMsg item{};
@@ -1664,51 +1241,23 @@ void AudioEngine::OnGameFrameDrain() noexcept {
             }
         }
     }
-
-    const uint64_t t1 = clk.NowTicks();
-    telemetry_.RecordMainTick(clk.TicksToNs(t1 - t0), sent);
+    main_ticks_.fetch_add(1, std::memory_order_relaxed);
+    if (sent > 0) {
+        voice_msgs_sent_.fetch_add(sent, std::memory_order_relaxed);
+    }
 }
 
 void AudioEngine::GetStats(audio_native_stats& out) const noexcept {
-    out.audio_ticks = telemetry_.AudioTicks();
-    out.main_ticks = telemetry_.MainTicks();
-    out.voice_msgs_built = telemetry_.VoiceMsgsBuilt();
-    out.voice_msgs_sent = telemetry_.VoiceMsgsSent();
-    out.opus_frames_encoded = telemetry_.OpusFramesEncoded();
-    out.total_opus_bytes = telemetry_.TotalOpusBytes();
-    out.silk_hybrid_frames = telemetry_.SilkHybridFrames();
-    out.celt_frames = telemetry_.CeltFrames();
-    out.online_mask = GetEffectiveOnlineMask();
+    out.audio_ticks = audio_ticks_.load(std::memory_order_relaxed);
+    out.main_ticks = main_ticks_.load(std::memory_order_relaxed);
+    out.voice_msgs_built = voice_msgs_built_.load(std::memory_order_relaxed);
+    out.voice_msgs_sent = voice_msgs_sent_.load(std::memory_order_relaxed);
+    out.opus_frames_encoded = opus_frames_encoded_.load(std::memory_order_relaxed);
+    out.total_opus_bytes = total_opus_bytes_.load(std::memory_order_relaxed);
+    out.online_mask = GetOnlineMask();
     out.opus_complexity = GetOpusComplexity();
-    out.mixer_isa = static_cast<int32_t>(GetMixerDispatch().isa);
-    out.mode = static_cast<int32_t>(GetMode());
-    out.opus_backend = static_cast<int32_t>(GetOpusBackend());
     out.opus_application = GetOpusApplication();
-    out.opus_signal = GetOpusSignal();
-    out.opus_prediction_disabled = GetOpusPredictionDisabled();
-    out.opus_bitrate = GetOpusBitrate();
-}
-
-bool AudioEngine::DumpStatsJson(const char* path) const {
-    TelemetrySnapshotMeta meta{};
-    {
-        std::lock_guard<std::mutex> lock(workload_mutex_);
-        meta.workload = current_workload_;
-    }
-    const Engine2OpusApi& cur = ActiveOpusApi();
-    meta.mode = PerfModeName(GetMode());
-    meta.opus_backend = OpusBackendName(GetOpusBackend());
-    meta.opus_version = cur.version_string;
-    meta.native_isa = NativeIsaTierName();
-    meta.mixer_isa = MixerIsaName(GetMixerDispatch().isa);
-    meta.engine2_opus_path = cur.resolved_path;
-    meta.opus_complexity = GetOpusComplexity();
-    meta.opus_application = GetOpusApplication();
-    meta.opus_signal = GetOpusSignal();
-    meta.opus_prediction_disabled = GetOpusPredictionDisabled();
-    meta.opus_bitrate = GetOpusBitrate();
-    meta.online_mask = GetEffectiveOnlineMask();
-    return telemetry_.DumpJson(path, meta);
+    out.mixer_isa = static_cast<int32_t>(GetMixerDispatch().isa);
 }
 
 } // namespace audio_ext

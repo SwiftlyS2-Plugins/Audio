@@ -2,7 +2,6 @@
 #include "voice_proto.h"
 
 #include <cstdio>
-#include <cstring>
 #include <string>
 
 namespace audio_ext {
@@ -24,6 +23,10 @@ int32_t Api_GetOpusComplexity() {
     auto* b = Cs2Bridge::Instance();
     return b ? b->Engine().GetOpusComplexity() : -1;
 }
+int32_t Api_SetOpusApplication(int32_t app) {
+    auto* b = Cs2Bridge::Instance();
+    return (b && b->Engine().SetOpusApplication(app)) ? 0 : -1;
+}
 void Api_OpusReset(int32_t slot) {
     if (auto* b = Cs2Bridge::Instance()) b->Engine().OpusReset(slot);
 }
@@ -34,10 +37,6 @@ audio_source_handle Api_CreateSourceF32(const float* samples, uint32_t sample_co
 audio_source_handle Api_CreateSourcePcmBytes(const uint8_t* pcm_bytes, uint32_t byte_count) {
     auto* b = Cs2Bridge::Instance();
     return b ? b->Engine().CreateSourceBytes(pcm_bytes, byte_count) : AUDIO_INVALID_HANDLE;
-}
-audio_source_handle Api_CreateSourceFromFile(const char* path) {
-    auto* b = Cs2Bridge::Instance();
-    return b ? b->Engine().CreateSourceFromFile(path) : AUDIO_INVALID_HANDLE;
 }
 void Api_DestroySource(audio_source_handle source) {
     if (auto* b = Cs2Bridge::Instance()) b->Engine().DestroySource(source);
@@ -124,65 +123,10 @@ int32_t Api_ChannelUnmuteAll(audio_channel_handle ch) {
 }
 uint64_t Api_GetOnlineMask() {
     auto* b = Cs2Bridge::Instance();
-    return b ? b->Engine().GetEffectiveOnlineMask() : 0;
-}
-void Api_SetOnlineMaskOverride(int32_t enabled, uint64_t mask) {
-    if (auto* b = Cs2Bridge::Instance()) b->Engine().SetOnlineMaskOverride(enabled != 0, mask);
+    return b ? b->Engine().GetOnlineMask() : 0;
 }
 void Api_GetStats(audio_native_stats* out_stats) {
     if (auto* b = Cs2Bridge::Instance(); b && out_stats) b->Engine().GetStats(*out_stats);
-}
-void Api_ResetStats() {
-    if (auto* b = Cs2Bridge::Instance()) b->Engine().ResetStats();
-}
-int32_t Api_DumpStatsJson(const char* path) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().DumpStatsJson(path)) ? 0 : -1;
-}
-int32_t Api_BenchLoad(const char* p1, const char* p2) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().BenchLoad(p1, p2)) ? 0 : -1;
-}
-int32_t Api_BenchStart(const char* w) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().BenchStart(w)) ? 0 : -1;
-}
-int32_t Api_BenchStop() {
-    auto* b = Cs2Bridge::Instance();
-    if (!b) return -1;
-    b->Engine().BenchStop();
-    return 0;
-}
-int32_t Api_SetMode(int32_t mode) {
-    auto* b = Cs2Bridge::Instance();
-    if (!b || mode < 0 || mode > 3) return -1;
-    b->Engine().SetMode(static_cast<PerfMode>(mode));
-    return 0;
-}
-int32_t Api_SetOpusBackend(int32_t backend) {
-    auto* b = Cs2Bridge::Instance();
-    if (!b || (backend != 0 && backend != 1)) return -1;
-    return b->Engine().SetOpusBackend(static_cast<OpusBackendKind>(backend)) ? 0 : -1;
-}
-int32_t Api_SetOpusApplication(int32_t app) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().SetOpusApplication(app)) ? 0 : -1;
-}
-int32_t Api_SetOpusSignal(int32_t sig) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().SetOpusSignal(sig)) ? 0 : -1;
-}
-int32_t Api_SetOpusPredictionDisabled(int32_t disabled) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().SetOpusPredictionDisabled(disabled != 0)) ? 0 : -1;
-}
-int32_t Api_SetOpusBitrate(int32_t bitrate_bps) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().SetOpusBitrate(bitrate_bps)) ? 0 : -1;
-}
-int32_t Api_BenchMode(const char* mode, const char* backend, int32_t bitrate_bps, const char* signal) {
-    auto* b = Cs2Bridge::Instance();
-    return (b && b->Engine().BenchMode(mode, backend, bitrate_bps, signal)) ? 0 : -1;
 }
 const char* Api_GetNativeIsaName() {
     return NativeIsaTierName();
@@ -194,10 +138,10 @@ const audio_native_api_v1 g_shared_api = {
     &Api_SetRunning,
     &Api_SetOpusComplexity,
     &Api_GetOpusComplexity,
+    &Api_SetOpusApplication,
     &Api_OpusReset,
     &Api_CreateSourceF32,
     &Api_CreateSourcePcmBytes,
-    &Api_CreateSourceFromFile,
     &Api_DestroySource,
     &Api_GetSourceFrameCount,
     &Api_UseChannel,
@@ -220,20 +164,7 @@ const audio_native_api_v1 g_shared_api = {
     &Api_ChannelMuteAll,
     &Api_ChannelUnmuteAll,
     &Api_GetOnlineMask,
-    &Api_SetOnlineMaskOverride,
     &Api_GetStats,
-    &Api_ResetStats,
-    &Api_DumpStatsJson,
-    &Api_BenchLoad,
-    &Api_BenchStart,
-    &Api_BenchStop,
-    &Api_SetMode,
-    &Api_SetOpusBackend,
-    &Api_SetOpusApplication,
-    &Api_SetOpusSignal,
-    &Api_SetOpusPredictionDisabled,
-    &Api_SetOpusBitrate,
-    &Api_BenchMode,
     &Api_GetNativeIsaName,
 };
 
@@ -283,7 +214,7 @@ bool Cs2Bridge::Initialize(const sw_memory_00001* memory, const sw_shared_00001*
     (void)GetVoiceMetaCached();
 
     std::string err;
-    if (!engine_.Init(this, nullptr, /*start_worker=*/true, &err)) {
+    if (!engine_.Init(this, /*start_worker=*/true, &err)) {
         std::fprintf(stderr, "[audio_native] AudioEngine::Init failed: %s\n", err.c_str());
         Shutdown();
         return false;
@@ -308,14 +239,12 @@ bool Cs2Bridge::Initialize(const sw_memory_00001* memory, const sw_shared_00001*
     }
 
     std::printf(
-        "[audio_native] Loaded successfully! tier=%s mixer_isa=%s backend=%s opus=%s (%s) complexity=%d low_delay=%d\n",
+        "[audio_native] Loaded successfully! tier=%s mixer_isa=%s opus=%s complexity=%d low_delay=%d\n",
         NativeIsaTierName(),
         MixerIsaName(GetMixerDispatch().isa),
-        OpusBackendName(engine_.GetOpusBackend()),
-        engine_.ActiveOpusApi().version_string.c_str(),
-        engine_.ActiveOpusApi().resolved_path.c_str(),
+        StaticOpusVersion(),
         engine_.GetOpusComplexity(),
-        engine_.GetOpusApplication() == kOpusApplicationRestrictedLowdelay ? 1 : 0);
+        engine_.GetOpusApplication() == OPUS_APPLICATION_RESTRICTED_LOWDELAY ? 1 : 0);
     std::fflush(stdout);
     return true;
 }

@@ -1,24 +1,19 @@
 #include "audio_engine.h"
 #include "audio_mixer.h"
-#include "engine2_opus.h"
 #include "spsc_queue.h"
 #include "voice_proto.h"
 
 #include <google/protobuf/message_lite.h>
 #include <google/protobuf/parse_context.h>
+#include <opus.h>
 #include <swiftlys2/sw_extension.h>
 
 #include <atomic>
-#include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <filesystem>
-#include <fstream>
-#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -78,7 +73,6 @@ void TestMixerKernels() {
     for (MixerIsa isa : isas) {
         if (isa == MixerIsa::Scalar) continue;
         const MixerDispatchTable tbl = GetMixerTableForIsa(isa);
-        // AVX2+FMA and AVX-512F are 0-ULP exact with std::fmaf; SSE2 (mul+add without FMA) is within <=1 ULP.
         const uint32_t max_fma_ulp = (isa == MixerIsa::Sse2) ? 2u : 0u;
 
         for (size_t unalign = 0; unalign <= 3; ++unalign) {
@@ -94,7 +88,6 @@ void TestMixerKernels() {
                     const float v1 = vp[0];
                     const float v2 = vp[1];
 
-                    // 1. CopyScaled (0 ULP across ALL ISAs including SSE2!)
                     std::fill(dst_ref.begin(), dst_ref.end(), -99.0f);
                     std::fill(dst_got.begin(), dst_got.end(), -99.0f);
                     scalar.copy_scaled(dst_ref.data() + unalign, s1.data() + unalign, len, v1);
@@ -108,7 +101,6 @@ void TestMixerKernels() {
                         }
                     }
 
-                    // 2. MixTwoScaled
                     std::fill(dst_ref.begin(), dst_ref.end(), -99.0f);
                     std::fill(dst_got.begin(), dst_got.end(), -99.0f);
                     scalar.mix_two_scaled(dst_ref.data() + unalign, s1.data() + unalign, s2.data() + unalign, len, v1, v2);
@@ -118,14 +110,13 @@ void TestMixerKernels() {
                         if (is_guard ? (FloatBits(dst_ref[i]) != FloatBits(dst_got[i]))
                                      : (UlpDiff(dst_ref[i], dst_got[i]) > max_fma_ulp && std::fabs(dst_ref[i] - dst_got[i]) > 1e-6f))
                         {
-                            std::fprintf(stderr, "[FAIL] MixTwoScaled mismatch isa=%s len=%zu off=%zu i=%zu ref=%.8f got=%.8f\n",
-                                MixerIsaName(isa), len, unalign, i, dst_ref[i], dst_got[i]);
+                            std::fprintf(stderr, "[FAIL] MixTwoScaled mismatch isa=%s len=%zu off=%zu i=%zu\n",
+                                MixerIsaName(isa), len, unalign, i);
                             ++g_failures;
                             return;
                         }
                     }
 
-                    // 3. MixTwoAdd (0 ULP across ALL ISAs including SSE2!)
                     std::fill(dst_ref.begin(), dst_ref.end(), -99.0f);
                     std::fill(dst_got.begin(), dst_got.end(), -99.0f);
                     scalar.mix_two_add(dst_ref.data() + unalign, s1.data() + unalign, s2.data() + unalign, len);
@@ -139,7 +130,6 @@ void TestMixerKernels() {
                         }
                     }
 
-                    // 4. MixAddScaled
                     dst_ref = init_dst;
                     dst_got = init_dst;
                     scalar.mix_add_scaled(dst_ref.data() + unalign, s1.data() + unalign, len, v1);
@@ -156,7 +146,6 @@ void TestMixerKernels() {
                         }
                     }
 
-                    // 5. MixAddInPlace (0 ULP across ALL ISAs including SSE2!)
                     dst_ref = init_dst;
                     dst_got = init_dst;
                     scalar.mix_add_inplace(dst_ref.data() + unalign, s1.data() + unalign, len);
@@ -219,40 +208,6 @@ void TestSpscQueue() {
     consumer.join();
     CHECK(ok.load(), "SPSC concurrent 500k FIFO integrity");
     std::printf("[PASS] SPSC lock-free ring queue verified (500k concurrent items)\n");
-}
-
-void TestLatencyRingConcurrentReset() {
-    LatencyRing ring(1024);
-    for (uint64_t i = 0; i < 100; ++i) ring.Record(1000000);
-    ring.Reset();
-    auto empty_sum = ring.Compute();
-    CHECK(empty_sum.n == 0, "LatencyRing empty immediately after Reset");
-
-    for (uint64_t i = 0; i < 50; ++i) ring.Record(200);
-    auto post_sum = ring.Compute();
-    CHECK(post_sum.n == 50 && post_sum.p50 == 200.0 && post_sum.p99 == 200.0,
-          "LatencyRing excludes pre-reset samples");
-
-    std::atomic<bool> stop_writer{false};
-    std::atomic<uint64_t> phase{0};
-    std::thread writer([&]() {
-        while (!stop_writer.load(std::memory_order_acquire)) {
-            ring.Record(phase.load(std::memory_order_acquire) == 0 ? 999999ull : 42ull);
-        }
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    phase.store(1, std::memory_order_release);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    ring.Reset();
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    stop_writer.store(true, std::memory_order_release);
-    writer.join();
-
-    auto final_sum = ring.Compute();
-    CHECK(final_sum.n > 0 && final_sum.p50 == 42.0 && final_sum.p99 == 42.0,
-          "Concurrent LatencyRing Reset never loses reset or leaks pre-reset samples");
-    std::printf("[PASS] LatencyRing monotonic base_ concurrent Reset verified (n=%llu, p99=%.1f)\n",
-        static_cast<unsigned long long>(final_sum.n), final_sum.p99);
 }
 
 struct DecodedVoiceData {
@@ -456,46 +411,31 @@ public:
     std::atomic<uint64_t> destroys{0};
 };
 
-// Cross-codec verification: encode with static hidden libopus 1.5.2 across ALL 4 modes,
-// decode with CS2 libengine2.so opus_decode_float (or static decoder if engine2 unavailable).
-void TestStaticOpus152AndCrossDecode(const char* engine2_path) {
-    Engine2OpusApi static_api;
-    std::string err;
-    CHECK(LoadStaticOpus(static_api, &err), "LoadStaticOpus 1.5.2");
-    std::printf("[TEST] Static hidden Opus version: %s\n", static_api.version_string.c_str());
-    CHECK(static_api.version_string.find("1.5.2") != std::string::npos, "Static Opus version is 1.5.2");
+void TestStaticOpus152RoundTrip() {
+    const std::string ver(StaticOpusVersion());
+    std::printf("[TEST] Static hidden Opus version: %s\n", ver.c_str());
+    CHECK(ver.find("1.5.2") != std::string::npos, "Static Opus version is 1.5.2");
 
-    Engine2OpusApi engine2_api;
-    const bool has_engine2 = (engine2_path != nullptr) && LoadEngine2Opus(engine2_api, engine2_path, &err);
-    const Engine2OpusApi& dec_api = (has_engine2 && engine2_api.HasDecoder()) ? engine2_api : static_api;
-    std::printf("[TEST] Cross-decoder backend: %s (%s)\n",
-        has_engine2 ? "CS2 libengine2.so" : "static libopus 1.5.2",
-        dec_api.resolved_path.c_str());
-
-    struct ModeSpec {
+    struct Spec {
         const char* name;
         int app;
         int complexity;
-        int pred_disabled;
-        int signal;
     };
-    const ModeSpec modes[] = {
-        {"quality",     kOpusApplicationAudio,              10, 0, kOpusSignalMusic},
-        {"balanced",    kOpusApplicationRestrictedLowdelay,  5, 0, kOpusAuto},
-        {"performance", kOpusApplicationRestrictedLowdelay,  2, 0, kOpusAuto},
-        {"extreme",     kOpusApplicationRestrictedLowdelay,  0, 1, kOpusAuto},
+    const Spec specs[] = {
+        {"lowdelay_c10", OPUS_APPLICATION_RESTRICTED_LOWDELAY, 10},
+        {"lowdelay_c5",  OPUS_APPLICATION_RESTRICTED_LOWDELAY,  5},
+        {"lowdelay_c0",  OPUS_APPLICATION_RESTRICTED_LOWDELAY,  0},
+        {"audio_c10",    OPUS_APPLICATION_AUDIO,               10},
     };
 
-    for (const auto& m : modes) {
-        int opus_err = 0;
-        OpusEncoderOpaque* enc = static_api.encoder_create(48000, 1, m.app, &opus_err);
-        CHECK(enc != nullptr && opus_err == kOpusOk, "static opus_encoder_create");
-        CHECK(static_api.encoder_ctl(enc, kOpusSetComplexityRequest, m.complexity) == kOpusOk, "set complexity");
-        CHECK(static_api.encoder_ctl(enc, kOpusSetSignalRequest, m.signal) == kOpusOk, "set signal");
-        CHECK(static_api.encoder_ctl(enc, kOpusSetPredictionDisabledRequest, m.pred_disabled) == kOpusOk, "set pred");
+    for (const auto& sp : specs) {
+        int err = OPUS_OK;
+        OpusEncoder* enc = opus_encoder_create(48000, 1, sp.app, &err);
+        CHECK(enc != nullptr && err == OPUS_OK, "opus_encoder_create");
+        CHECK(opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(sp.complexity)) == OPUS_OK, "set complexity");
 
-        OpusDecoderOpaque* dec = dec_api.decoder_create(48000, 1, &opus_err);
-        CHECK(dec != nullptr && opus_err == kOpusOk, "decoder_create");
+        OpusDecoder* dec = opus_decoder_create(48000, 1, &err);
+        CHECK(dec != nullptr && err == OPUS_OK, "opus_decoder_create");
 
         double energy = 0.0;
         for (int f = 0; f < 10; ++f) {
@@ -505,34 +445,30 @@ void TestStaticOpus152AndCrossDecode(const char* engine2_path) {
                 pcm_in[i] = 0.5f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 440.0 * t));
             }
             uint8_t pkt[kOpusMaxBytes];
-            const int32_t nbytes = static_api.encode_float(enc, pcm_in, kFrameSize, pkt, sizeof(pkt));
-            CHECK(nbytes > 2, "static opus_encode_float returned valid bytes");
+            const opus_int32 nbytes = opus_encode_float(enc, pcm_in, kFrameSize, pkt, sizeof(pkt));
+            CHECK(nbytes > 2, "opus_encode_float returned valid bytes");
 
             float pcm_out[kFrameSize]{};
-            const int dec_n = dec_api.decode_float(dec, pkt, nbytes, pcm_out, kFrameSize, 0);
-            CHECK(dec_n == kFrameSize, "cross-decoder returned 480 samples");
+            const int dec_n = opus_decode_float(dec, pkt, nbytes, pcm_out, kFrameSize, 0);
+            CHECK(dec_n == kFrameSize, "opus_decode_float returned 480 samples");
             if (f >= 3) {
                 for (float s : pcm_out) energy += static_cast<double>(s) * s;
             }
         }
 
-        CHECK(energy > 50.0, "cross-decoded sine energy > 50.0");
-        std::printf("  [PASS] mode=%-11s -> decoded by %s: energy=%.1f\n",
-            m.name, has_engine2 ? "libengine2.so" : "static", energy);
-
-        dec_api.decoder_destroy(dec);
-        static_api.encoder_destroy(enc);
+        CHECK(energy > 50.0, "decoded sine energy > 50.0");
+        opus_decoder_destroy(dec);
+        opus_encoder_destroy(enc);
     }
 
-    UnloadEngine2Opus(engine2_api);
-    UnloadEngine2Opus(static_api);
+    std::printf("[PASS] Static hidden libopus 1.5.2 encode/decode round-trip verified\n");
 }
 
-void TestAudioEngineAllModesAndBackends(const char* engine2_path) {
+void TestAudioEngineCore() {
     MockVoiceTransport transport;
     AudioEngine engine;
     std::string err;
-    CHECK(engine.Init(&transport, engine2_path, /*start_worker=*/false, &err), "AudioEngine::Init");
+    CHECK(engine.Init(&transport, /*start_worker=*/false, &err), "AudioEngine::Init");
     engine.SetOnlineMask(~0ull);
 
     std::vector<float> s1(kFrameSize * 60), s2(kFrameSize * 60);
@@ -548,76 +484,51 @@ void TestAudioEngineAllModesAndBackends(const char* engine2_path) {
     engine.ChannelSetSource(ch1, h_src1);
     engine.ChannelSetSource(ch2, h_src2);
 
-    // Verify all 4 modes on static libopus 1.5.2 (and switching to engine2 if available)
-    const char* mode_names[] = {"quality", "balanced", "performance", "extreme"};
-    for (const char* m : mode_names) {
-        CHECK(engine.BenchMode(m, "static", 0, nullptr), "BenchMode static");
-        CHECK(engine.BenchStart("uniform"), "BenchStart uniform");
-        transport.ClearSent();
-        engine.ProcessTick();
-        engine.OnGameFrameDrain();
-        CHECK(transport.sent.size() == 1 && transport.sent[0].mask == ~0ull, "uniform emits 1 multicast packet");
-    }
-
-    // Verify groups4 and unique64 preserve mode (balanced, C5)
-    CHECK(engine.BenchMode("balanced", "static", 40000, nullptr), "BenchMode balanced 40kbps");
-    CHECK(engine.BenchStart("groups4"), "BenchStart groups4");
-    CHECK(engine.GetOpusComplexity() == 5 && engine.GetOpusApplication() == kOpusApplicationRestrictedLowdelay,
-          "BenchStart(groups4) preserves balanced mode");
+    // 1. Uniform broadcast (1 multicast message for all 64 slots)
+    engine.ChannelSetVolumeAll(ch1, 0.8f);
+    engine.ChannelSetVolumeAll(ch2, 0.5f);
+    engine.ChannelPlayAll(ch1);
+    engine.ChannelPlayAll(ch2);
     transport.ClearSent();
     engine.ProcessTick();
     engine.OnGameFrameDrain();
-    CHECK(transport.sent.size() == 4, "groups4 emits 4 messages");
+    CHECK(transport.sent.size() == 1 && transport.sent[0].mask == ~0ull, "uniform emits 1 multicast packet");
 
-    CHECK(engine.BenchStart("unique64"), "BenchStart unique64");
+    // 2. Hot-reload complexity & application
+    CHECK(engine.SetOpusComplexity(5), "SetOpusComplexity(5)");
+    CHECK(engine.SetOpusApplication(OPUS_APPLICATION_AUDIO), "SetOpusApplication(AUDIO)");
+    CHECK(engine.GetOpusComplexity() == 5 && engine.GetOpusApplication() == OPUS_APPLICATION_AUDIO, "config updated");
+
+    // 3. 4-group parallel encode
+    for (int s = 0; s < kMaxPlayers; ++s) {
+        engine.ChannelSetVolume(ch1, s, 0.25f + 0.20f * static_cast<float>(s % 4));
+    }
     transport.ClearSent();
     engine.ProcessTick();
     engine.OnGameFrameDrain();
-    CHECK(transport.sent.size() == 64, "unique64 emits 64 messages");
+    CHECK(transport.sent.size() == 4, "4-group workload emits 4 messages");
 
-    // Verify runtime switching between static and engine2 backend without leaking or crashing
-    if (engine.HasEngine2Backend()) {
-        CHECK(engine.BenchMode("quality", "engine2", 40000, "auto"), "BenchMode quality engine2 40kbps auto");
-        CHECK(engine.GetOpusBackend() == OpusBackendKind::Engine2, "switched to engine2 backend");
-        CHECK(engine.GetOpusSignal() == kOpusAuto, "signal override auto applied");
-        CHECK(engine.BenchStart("uniform"), "BenchStart uniform on engine2");
-        transport.ClearSent();
-        engine.ProcessTick();
-        engine.OnGameFrameDrain();
-        CHECK(transport.sent.size() == 1, "engine2 backend emits valid packet");
-
-        // Switch back to static
-        CHECK(engine.BenchMode("balanced", "static", 0, nullptr), "switch back to static");
-        CHECK(engine.BenchStart("uniform"), "BenchStart uniform back on static");
-        transport.ClearSent();
-        engine.ProcessTick();
-        engine.OnGameFrameDrain();
-        CHECK(transport.sent.size() == 1, "switched back to static cleanly");
+    // 4. 64-unique-group parallel encode
+    for (int s = 0; s < kMaxPlayers; ++s) {
+        engine.ChannelSetVolume(ch1, s, 0.20f + 0.01f * static_cast<float>(s));
+        engine.ChannelSetVolume(ch2, s, 0.85f - 0.01f * static_cast<float>(s));
     }
+    transport.ClearSent();
+    engine.ProcessTick();
+    engine.OnGameFrameDrain();
+    CHECK(transport.sent.size() == 64, "64-unique workload emits 64 messages");
 
-    // Verify JSON dump contains all Phase 2 fields
-    const char* tmp_json = "/tmp/test_audio_native_phase2.json";
-    CHECK(engine.DumpStatsJson(tmp_json), "DumpStatsJson succeeded");
-    {
-        std::ifstream jf(tmp_json);
-        std::string content((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
-        CHECK(content.find("\"mode\": \"balanced\"") != std::string::npos, "JSON has mode");
-        CHECK(content.find("\"opus_backend\": \"static\"") != std::string::npos, "JSON has opus_backend");
-        CHECK(content.find("\"opus_version\": \"libopus 1.5.2\"") != std::string::npos, "JSON has opus_version 1.5.2");
-        CHECK(content.find("\"native_isa\": \"compat\"") != std::string::npos, "JSON has native_isa");
-        CHECK(content.find("\"silk_hybrid_frames\":") != std::string::npos, "JSON has silk_hybrid_frames");
-        CHECK(content.find("\"celt_frames\":") != std::string::npos, "JSON has celt_frames");
-    }
-    std::remove(tmp_json);
+    audio_native_stats st{};
+    engine.GetStats(st);
+    CHECK(st.audio_ticks == 3 && st.voice_msgs_sent == 69 && st.opus_complexity == 5, "runtime stats accurate");
 
     engine.Shutdown();
     CHECK(transport.allocs.load() == transport.destroys.load(), "Zero leaked CNetMessage objects");
-    std::printf("[PASS] AudioEngine Phase 2 modes/backends/TOC/JSON/zero-leak verified (%llu/%llu msgs)\n",
+    std::printf("[PASS] AudioEngine uniform/4-group/64-group/hot-reload/zero-leak verified (%llu/%llu msgs)\n",
         static_cast<unsigned long long>(transport.allocs.load()),
         static_cast<unsigned long long>(transport.destroys.load()));
 }
 
-// Verify universal loader audio_native.so dispatches all 3 sibling backends cleanly via AUDIO_NATIVE_ISA.
 void TestUniversalLoaderDispatch() {
 #ifdef AUDIO_NATIVE_DIST_DIR
     const std::string loader_path = std::string(AUDIO_NATIVE_DIST_DIR) + "/audio_native.so";
@@ -626,8 +537,6 @@ void TestUniversalLoaderDispatch() {
     std::vector<const char*> tiers = {"auto", "compat"};
     if (hw == MixerIsa::Avx2Fma || hw == MixerIsa::Avx512F) tiers.push_back("avx2");
 
-    // Minimal fake sw_init_context that returns SW_E_FAILED from core() after backend sw_extension_init is reached.
-    // This proves dlopen + CPUID + dlsym(sw_extension_init) + invocation + dlclose work cleanly for every tier!
     static int g_core_calls = 0;
     sw_init_context fake_ctx{};
     fake_ctx.core = [](const sw_init_context*, const char*, sw_ptr_out out) -> sw_status {
@@ -646,7 +555,6 @@ void TestUniversalLoaderDispatch() {
             CHECK(init_fn != nullptr, "dlsym sw_extension_init on loader");
             if (init_fn) {
                 const int32_t rc = init_fn(&fake_ctx);
-                // Backend queried SwCore00002 & SwCore00001 and returned SW_E_FAILED gracefully.
                 CHECK(rc == SW_E_FAILED && g_core_calls >= 2,
                       "universal loader forwarded sw_extension_init into backend");
             }
@@ -660,27 +568,18 @@ void TestUniversalLoaderDispatch() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
     TestMixerKernels();
     TestSpscQueue();
-    TestLatencyRingConcurrentReset();
     TestVoiceDataProto();
-
-    const char* engine2_path = nullptr;
-    if (argc > 1) {
-        engine2_path = argv[1];
-    } else if (const char* env = std::getenv("ENGINE2_SO_PATH")) {
-        engine2_path = env;
-    }
-
-    TestStaticOpus152AndCrossDecode(engine2_path);
-    TestAudioEngineAllModesAndBackends(engine2_path);
+    TestStaticOpus152RoundTrip();
+    TestAudioEngineCore();
     TestUniversalLoaderDispatch();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);
         return 1;
     }
-    std::printf("ALL PHASE 2 NATIVE UNIT TESTS PASSED.\n");
+    std::printf("ALL NATIVE UNIT TESTS PASSED.\n");
     return 0;
 }

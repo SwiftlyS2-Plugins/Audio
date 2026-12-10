@@ -2,10 +2,10 @@
 
 #include "audio_mixer.h"
 #include "audio_native_api.h"
-#include "engine2_opus.h"
 #include "spsc_queue.h"
-#include "telemetry.h"
 #include "work_pool.h"
+
+#include <opus.h>
 
 #include <array>
 #include <atomic>
@@ -27,16 +27,8 @@ constexpr int kGroupBufferBytes = ((kOpusMaxBytes * kMaxPackets) + 63) & ~63;
 constexpr int kTickIntervalMs = AUDIO_NATIVE_TICK_MS;
 constexpr int kParallelGroupThreshold = 2;
 
-enum class PerfMode : int32_t {
-    Quality = AUDIO_MODE_QUALITY,
-    Balanced = AUDIO_MODE_BALANCED,
-    Performance = AUDIO_MODE_PERFORMANCE,
-    Extreme = AUDIO_MODE_EXTREME,
-};
-
-const char* PerfModeName(PerfMode mode) noexcept;
-bool ParsePerfMode(const char* name, PerfMode& out) noexcept;
 const char* NativeIsaTierName() noexcept;
+const char* StaticOpusVersion() noexcept;
 
 class IVoiceTransport {
 public:
@@ -57,7 +49,6 @@ struct NativeAudioSource {
 
     static std::shared_ptr<NativeAudioSource> FromFloats(const float* data, size_t count);
     static std::shared_ptr<NativeAudioSource> FromBytes(const uint8_t* bytes, size_t byte_count);
-    static std::shared_ptr<NativeAudioSource> FromFile(const char* path);
 };
 
 struct ChannelSnapshot {
@@ -142,48 +133,25 @@ public:
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    bool Init(
-        IVoiceTransport* transport,
-        const char* explicit_engine2_path = nullptr,
-        bool start_worker = true,
-        std::string* err_out = nullptr);
-
+    bool Init(IVoiceTransport* transport, bool start_worker = true, std::string* err_out = nullptr);
     void Shutdown();
 
     void SetRunning(bool running) noexcept { running_.store(running, std::memory_order_release); }
     bool IsRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
-    // Performance mode, backend, and individual Opus controls
-    bool SetMode(PerfMode mode);
-    PerfMode GetMode() const noexcept { return mode_.load(std::memory_order_acquire); }
-    bool SetOpusBackend(OpusBackendKind backend);
-    OpusBackendKind GetOpusBackend() const noexcept { return active_backend_.load(std::memory_order_acquire); }
-    bool HasEngine2Backend() const noexcept { return engine2_opus_api_.IsLoaded(); }
-    bool HasStaticBackend() const noexcept { return static_opus_api_.IsLoaded(); }
-
     bool SetOpusComplexity(int32_t complexity);
     int32_t GetOpusComplexity() const noexcept { return complexity_.load(std::memory_order_acquire); }
     bool SetOpusApplication(int32_t application);
     int32_t GetOpusApplication() const noexcept { return application_.load(std::memory_order_acquire); }
-    bool SetOpusSignal(int32_t signal);
-    int32_t GetOpusSignal() const noexcept { return signal_.load(std::memory_order_acquire); }
-    bool SetOpusPredictionDisabled(int32_t disabled);
-    int32_t GetOpusPredictionDisabled() const noexcept { return prediction_disabled_.load(std::memory_order_acquire); }
-    bool SetOpusBitrate(int32_t bitrate_bps);
-    int32_t GetOpusBitrate() const noexcept { return bitrate_.load(std::memory_order_acquire); }
-
     void OpusReset(int32_t slot) noexcept;
 
-    // Online player mask management
     void SetPlayerOnline(int32_t slot, bool online) noexcept;
     void SetOnlineMask(uint64_t mask) noexcept { online_mask_.store(mask, std::memory_order_release); }
-    void SetOnlineMaskOverride(bool enabled, uint64_t mask) noexcept;
-    uint64_t GetEffectiveOnlineMask() const noexcept;
+    uint64_t GetOnlineMask() const noexcept { return online_mask_.load(std::memory_order_acquire); }
 
     // Sources & channels API
     audio_source_handle CreateSourceFloats(const float* samples, uint32_t sample_count);
     audio_source_handle CreateSourceBytes(const uint8_t* bytes, uint32_t byte_count);
-    audio_source_handle CreateSourceFromFile(const char* path);
     void DestroySource(audio_source_handle handle);
     int32_t GetSourceFrameCount(audio_source_handle handle) const;
 
@@ -207,35 +175,18 @@ public:
     bool ChannelMuteAll(audio_channel_handle ch);
     bool ChannelUnmuteAll(audio_channel_handle ch);
 
-    // Benchmark commands (matching @bench-runner #20/#21 contract)
-    bool BenchLoad(const char* ch1_path, const char* ch2_path);
-    bool BenchMode(const char* mode, const char* backend, int32_t bitrate_bps, const char* signal);
-    bool BenchStart(const char* workload);
-    bool BenchStop();
-
     // Hot paths
     void ProcessTick();
     void OnGameFrameDrain() noexcept;
 
-    // Telemetry & inspection
     void GetStats(audio_native_stats& out) const noexcept;
-    void ResetStats() noexcept { telemetry_.Reset(); }
-    bool DumpStatsJson(const char* path) const;
-    const Engine2OpusApi& ActiveOpusApi() const noexcept;
-    const Engine2OpusApi& Engine2Api() const noexcept { return engine2_opus_api_; }
-    const Engine2OpusApi& StaticApi() const noexcept { return static_opus_api_; }
-    Telemetry& GetTelemetry() noexcept { return telemetry_; }
 
 private:
     struct alignas(64) OpusEncoderSlot {
         std::mutex mutex;
-        OpusEncoderOpaque* handle = nullptr;
-        OpusBackendKind applied_backend = OpusBackendKind::Static;
+        OpusEncoder* handle = nullptr;
         int32_t applied_application = -1;
         int32_t applied_complexity = -1;
-        int32_t applied_signal = 0;
-        int32_t applied_prediction_disabled = -1;
-        int32_t applied_bitrate = -9999;
         std::atomic<int32_t> pending_reset{0};
     };
 
@@ -250,9 +201,6 @@ private:
         int32_t buffer_index = 0;
         int32_t packet_count = 0;
         uint32_t offsets[kMaxPackets]{};
-        uint64_t mix_ticks = 0;
-        uint32_t silk_hybrid_frames = 0;
-        uint32_t celt_frames = 0;
     };
 
     struct UnpausedRef {
@@ -268,38 +216,32 @@ private:
     void AssignEncoders(int group_count);
     void EncodeGroup(int g) noexcept;
     static void EncodeGroupTrampoline(void* ctx, int g) noexcept;
-    const Engine2OpusApi& ApiForBackend(OpusBackendKind kind) const noexcept;
-    OpusEncoderOpaque* GetOrCreateEncoderLocked(OpusEncoderSlot& slot, const Engine2OpusApi*& out_api) noexcept;
+    OpusEncoder* GetOrCreateEncoderLocked(OpusEncoderSlot& slot) noexcept;
     std::shared_ptr<NativeAudioChannel> FindChannel(audio_channel_handle h) const;
     std::shared_ptr<const NativeAudioSource> FindSource(audio_source_handle h) const;
 
-    Engine2OpusApi static_opus_api_;
-    Engine2OpusApi engine2_opus_api_;
     IVoiceTransport* transport_ = nullptr;
-    Telemetry telemetry_;
     WorkPool work_pool_;
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> running_{true};
 
-    // Active Opus config (default: complexity=10, low_delay=true + Static libopus 1.5.2)
-    std::atomic<PerfMode> mode_{PerfMode::Balanced};
-    std::atomic<OpusBackendKind> active_backend_{OpusBackendKind::Static};
+    // Active Opus config (default: complexity=10, low_delay=true via static hidden libopus 1.5.2)
     std::atomic<int32_t> complexity_{10};
-    std::atomic<int32_t> application_{kOpusApplicationRestrictedLowdelay};
-    std::atomic<int32_t> signal_{kOpusAuto};
-    std::atomic<int32_t> prediction_disabled_{0};
-    std::atomic<int32_t> bitrate_{0}; // 0 => OPUS_AUTO (-1000)
+    std::atomic<int32_t> application_{OPUS_APPLICATION_RESTRICTED_LOWDELAY};
 
+    std::atomic<uint64_t> online_mask_{0};
     std::atomic<uint64_t> pending_reset_mask_{0};
 
-    alignas(64) std::atomic<uint64_t> online_mask_{0};
-    std::atomic<bool> online_mask_override_enabled_{false};
-    std::atomic<uint64_t> online_mask_override_value_{0};
+    // Lightweight runtime counters
+    alignas(64) std::atomic<uint64_t> audio_ticks_{0};
+    std::atomic<uint64_t> voice_msgs_built_{0};
+    std::atomic<uint64_t> opus_frames_encoded_{0};
+    std::atomic<uint64_t> total_opus_bytes_{0};
+    alignas(64) std::atomic<uint64_t> main_ticks_{0};
+    std::atomic<uint64_t> voice_msgs_sent_{0};
 
-    mutable std::mutex workload_mutex_;
-    std::string current_workload_ = "idle";
-
+    // Sources & channels registries
     mutable std::mutex sources_mutex_;
     uint32_t next_source_handle_ = 1;
     std::unordered_map<audio_source_handle, std::shared_ptr<const NativeAudioSource>> sources_;
@@ -310,18 +252,14 @@ private:
     std::unordered_map<audio_channel_handle, std::shared_ptr<NativeAudioChannel>> channels_by_handle_;
     std::unordered_map<std::string, audio_channel_handle> channel_handles_by_id_;
 
-    audio_channel_handle bench_ch1_ = AUDIO_INVALID_HANDLE;
-    audio_channel_handle bench_ch2_ = AUDIO_INVALID_HANDLE;
-    audio_source_handle bench_src1_ = AUDIO_INVALID_HANDLE;
-    audio_source_handle bench_src2_ = AUDIO_INVALID_HANDLE;
-
+    // Lazily allocated Opus encoders (up to 64, 1 in uniform broadcast mode)
     std::array<OpusEncoderSlot, kMaxPlayers> encoders_;
     int32_t slot_last_encoder_[kMaxPlayers]{};
     uint64_t encoder_last_tick_[kMaxPlayers]{};
     uint64_t tick_counter_ = 0;
     uint32_t section_number_ = 0;
 
-    // Worker-only reusable scratch buffers (zero per-tick heap allocation).
+    // Reusable worker-thread scratch buffers (zero heap allocations on steady-state audio ticks)
     std::vector<std::shared_ptr<NativeAudioChannel>> channels_scratch_;
     std::vector<ChannelSnapshot> active_snaps_;
     std::vector<UnpausedRef> unpaused_refs_;
@@ -334,8 +272,10 @@ private:
     alignas(64) float group_mix_bufs_[kMaxPlayers][kFrameSize]{};
     alignas(64) uint8_t group_opus_bufs_[kMaxPlayers][kGroupBufferBytes]{};
 
+    // Lock-free SPSC queue: audio worker -> main GameFrame thread
     SpscQueue<QueuedVoiceMsg, 1024> send_queue_;
 
+    // Background 30ms timerfd worker thread
     int timer_fd_ = -1;
     int stop_event_fd_ = -1;
     std::atomic<bool> stop_worker_{false};

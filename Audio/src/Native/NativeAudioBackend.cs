@@ -35,17 +35,10 @@ internal struct AudioNativeStats
   public ulong VoiceMsgsSent;
   public ulong OpusFramesEncoded;
   public ulong TotalOpusBytes;
-  public ulong SilkHybridFrames;
-  public ulong CeltFrames;
   public ulong OnlineMask;
   public int OpusComplexity;
-  public int MixerIsa;
-  public int Mode;
-  public int OpusBackend;
   public int OpusApplication;
-  public int OpusSignal;
-  public int OpusPredictionDisabled;
-  public int OpusBitrate;
+  public int MixerIsa;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -57,11 +50,11 @@ internal unsafe struct AudioNativeApiV1
   public delegate* unmanaged[Cdecl]<int, int> SetRunning;
   public delegate* unmanaged[Cdecl]<int, int> SetOpusComplexity;
   public delegate* unmanaged[Cdecl]<int> GetOpusComplexity;
+  public delegate* unmanaged[Cdecl]<int, int> SetOpusApplication;
   public delegate* unmanaged[Cdecl]<int, void> OpusReset;
 
   public delegate* unmanaged[Cdecl]<float*, uint, uint> CreateSourceF32;
   public delegate* unmanaged[Cdecl]<byte*, uint, uint> CreateSourcePcmBytes;
-  public delegate* unmanaged[Cdecl]<byte*, uint> CreateSourceFromFile;
   public delegate* unmanaged[Cdecl]<uint, void> DestroySource;
   public delegate* unmanaged[Cdecl]<uint, int> GetSourceFrameCount;
 
@@ -86,35 +79,20 @@ internal unsafe struct AudioNativeApiV1
   public delegate* unmanaged[Cdecl]<uint, int> ChannelUnmuteAll;
 
   public delegate* unmanaged[Cdecl]<ulong> GetOnlineMask;
-  public delegate* unmanaged[Cdecl]<int, ulong, void> SetOnlineMaskOverride;
   public delegate* unmanaged[Cdecl]<AudioNativeStats*, void> GetStats;
-  public delegate* unmanaged[Cdecl]<void> ResetStats;
-  public delegate* unmanaged[Cdecl]<byte*, int> DumpStatsJson;
-
-  public delegate* unmanaged[Cdecl]<byte*, byte*, int> BenchLoad;
-  public delegate* unmanaged[Cdecl]<byte*, int> BenchStart;
-  public delegate* unmanaged[Cdecl]<int> BenchStop;
-
-  public delegate* unmanaged[Cdecl]<int, int> SetMode;
-  public delegate* unmanaged[Cdecl]<int, int> SetOpusBackend;
-  public delegate* unmanaged[Cdecl]<int, int> SetOpusApplication;
-  public delegate* unmanaged[Cdecl]<int, int> SetOpusSignal;
-  public delegate* unmanaged[Cdecl]<int, int> SetOpusPredictionDisabled;
-  public delegate* unmanaged[Cdecl]<int, int> SetOpusBitrate;
-  public delegate* unmanaged[Cdecl]<byte*, byte*, int, byte*, int> BenchMode;
   public delegate* unmanaged[Cdecl]<byte*> GetNativeIsaName;
 }
 
 /// <summary>
-/// Runtime bridge to the native C++/ASM SwiftlyS2 extension (<c>audio_native.so</c>) registered under
-/// <c>"audio.native.v1"</c>. When attached, all high-frequency mixing, Opus 1.5.2 encoding, protobuf
-/// serialization, and main-thread <c>GameFrame</c> voice sending run natively with zero managed
-/// <c>OnTick</c> hooks and zero GC allocations.
+/// Runtime bridge to the bundled native C++/ASM SwiftlyS2 extension (<c>audio_native.so</c>)
+/// registered under <c>"audio.native.v1"</c>. When attached, all high-frequency mixing, static
+/// libopus 1.5.2 encoding, protobuf serialization, and main-thread <c>GameFrame</c> voice sending
+/// run natively with zero managed <c>OnTick</c> hooks and zero GC allocations.
 /// </summary>
 public sealed unsafe class NativeAudioBackend : IDisposable
 {
   private const string SharedKey = "audio.native.v1";
-  private const uint ExpectedAbiVersion = 2;
+  private const uint ExpectedAbiVersion = 3;
 
   private AudioNativeApiV1* _api;
   private IExtensionService? _extensionService;
@@ -269,12 +247,8 @@ public sealed unsafe class NativeAudioBackend : IDisposable
       ? (int)OpusApplication.OPUS_APPLICATION_RESTRICTED_LOWDELAY
       : (int)OpusApplication.OPUS_APPLICATION_AUDIO;
 
-    api->SetOpusBackend(0); // static hidden libopus 1.5.2
     api->SetOpusApplication(application);
     api->SetOpusComplexity(complexity);
-    api->SetOpusSignal((int)OpusApplication.OPUS_AUTO);
-    api->SetOpusPredictionDisabled(0);
-    api->SetOpusBitrate(0);
 
     logger.LogInformation(
       "Configured native audio engine: complexity={Complexity}, low_delay={LowDelay}, native_isa={NativeIsa}, mixer_isa={MixerIsa}.",

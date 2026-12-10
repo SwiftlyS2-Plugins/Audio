@@ -92,10 +92,8 @@ function(add_audio_native_tier TIER_NAME)
     add_library(${CORE_TARGET} STATIC
         src/asm/audio_mixer_x86_64.S
         src/audio_mixer.cpp
-        src/engine2_opus.cpp
         src/work_pool.cpp
         src/voice_proto.cpp
-        src/telemetry.cpp
         src/audio_engine.cpp
     )
     set_target_properties(${CORE_TARGET} PROPERTIES
