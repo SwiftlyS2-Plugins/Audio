@@ -50,14 +50,19 @@ $PbLiteBuild = Join-Path $BuildRoot "protobuf-lite"
 $PbLiteLib = Join-Path $PbLiteBuild "Release\libprotobuf-lite.lib"
 if (-not (Test-Path $PbLiteLib)) {
     Write-Host "=== Building static libprotobuf-lite.lib $ProtobufVer (MSVC x64 /MT) ==="
-    cmake -S $ProtobufCMakeDir -B $PbLiteBuild -A x64 `
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
-        -Dprotobuf_MSVC_STATIC_RUNTIME=ON `
-        -Dprotobuf_BUILD_TESTS=OFF `
-        -Dprotobuf_BUILD_EXAMPLES=OFF `
-        -Dprotobuf_BUILD_SHARED_LIBS=OFF `
-        -Dprotobuf_BUILD_PROTOC_BINARIES=OFF `
-        -Dprotobuf_WITH_ZLIB=OFF
+    $PbArgs = @(
+        "-S", $ProtobufCMakeDir,
+        "-B", $PbLiteBuild,
+        "-A", "x64",
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+        "-Dprotobuf_MSVC_STATIC_RUNTIME=ON",
+        "-Dprotobuf_BUILD_TESTS=OFF",
+        "-Dprotobuf_BUILD_EXAMPLES=OFF",
+        "-Dprotobuf_BUILD_SHARED_LIBS=OFF",
+        "-Dprotobuf_BUILD_PROTOC_BINARIES=OFF",
+        "-Dprotobuf_WITH_ZLIB=OFF"
+    )
+    & cmake @PbArgs
     if ($LASTEXITCODE -ne 0) { throw "cmake configure protobuf-lite failed" }
 
     cmake --build $PbLiteBuild --config Release --target libprotobuf-lite --parallel

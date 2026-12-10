@@ -10,7 +10,7 @@ on:
 jobs:
   build-audio-native-linux:
     name: Build AudioNative Linux (manylinux_2_28 / glibc 2.28+)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
@@ -92,7 +92,7 @@ jobs:
 
   build-ffmpeg-linux:
     name: Build Pure-Audio Static FFmpeg Linux (musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -122,7 +122,7 @@ jobs:
 
   build-ffmpeg-windows:
     name: Build Pure-Audio Static FFmpeg Windows (mingw-w64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -151,7 +151,7 @@ jobs:
 
   build-plugin:
     name: Build & Package Audio Plugin (.NET 10)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [ build-audio-native-linux, build-audio-native-windows, build-ffmpeg-linux, build-ffmpeg-windows ]
     steps:
       - name: Checkout code
